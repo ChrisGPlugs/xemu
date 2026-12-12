@@ -268,8 +268,8 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
 
     DPRINTF("%s offset: %08x value: %02x size: %d, cycle: %d\n", __FUNCTION__, (uint32_t)offset, (uint8_t)value, size, s->flash_cycle);
 
-    // Reset
-    if(offset == 0x00 && value == 0xF0 && size == 1) {
+    // Reset (not while a program command waits for its data: that byte is data, whatever its value)
+    if(offset == 0x00 && value == 0xF0 && size == 1 && s->flash_state != XENIUM_MEMORY_STATE_WRITE) {
         DPRINTF("%s Flash Reset (Entering Normal flash state)\n", __FUNCTION__);
 
         s->flash_state = XENIUM_MEMORY_STATE_NORMAL;
