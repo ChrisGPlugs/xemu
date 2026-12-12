@@ -367,8 +367,9 @@ static void xenium_realize(DeviceState *dev, Error **errp)
     //Read MCPX Dump (512 bytes)
     const char *bootrom_file =
         object_property_get_str(qdev_get_machine(), "bootrom", NULL);
+    bool have_bootrom = (bootrom_file != NULL) && *bootrom_file;
 
-    if ((bootrom_file != NULL) && *bootrom_file) {
+    if (have_bootrom) {
         char *filename = qemu_find_file(QEMU_FILE_TYPE_BIOS, bootrom_file);
         assert(filename);
 
@@ -391,25 +392,31 @@ static void xenium_realize(DeviceState *dev, Error **errp)
     #define ROM_START 0xFF000000
     #define ROM_AREA (ROM_END - ROM_START - MCPX_SIZE)
 
-    memory_region_init_rom_device(&s->flash_mem, OBJECT(s), &xenium_flash_ops, s, "xenium.bios", ROM_AREA, &err);
+    /* Without an MCPX boot ROM the flash covers the whole 16 MiB window, reset
+     * vector included, as xemu's own BIOS loader maps a BIOS with no boot ROM. */
+    uint64_t rom_area = have_bootrom ? ROM_AREA : (uint64_t)ROM_END - ROM_START + 1;
+
+    memory_region_init_rom_device(&s->flash_mem, OBJECT(s), &xenium_flash_ops, s, "xenium.bios", rom_area, &err);
     memory_region_rom_device_set_romd(&s->flash_mem, false);
 
     //Setup memory aliases over the entire Flash ROM mapped region. (0xFF000000 to 0xFFFFFFFF)
     MemoryRegion *mr_bios = g_malloc(sizeof(MemoryRegion));
     assert(mr_bios != NULL);
-    memory_region_init_alias(mr_bios, NULL, "xenium.bios.alias", &s->flash_mem, 0, ROM_AREA);
+    memory_region_init_alias(mr_bios, NULL, "xenium.bios.alias", &s->flash_mem, 0, rom_area);
     memory_region_add_subregion(rom_memory__, ROM_START, mr_bios);
 
-    //Add MCPX memory and alias it to 0xFFFFFE00 in Xbox memory
-    //FIXME, most of page is not mirrored properly and overlaying the ideal 512bytes is really slow
-    unsigned int page_size = 4096;
-    MemoryRegion *mr_mcpx = g_malloc(sizeof(MemoryRegion));
-    memory_region_init_ram(mr_mcpx, NULL, "xbox.mcpx", page_size, &err);
-    void *mcpx_data = memory_region_get_ram_ptr(mr_mcpx);
-    memcpy(mcpx_data + page_size - MCPX_SIZE, mcpx_raw, MCPX_SIZE);
-    MemoryRegion *mr_mcpx_alias = g_malloc(sizeof(MemoryRegion));
-    memory_region_init_alias(mr_mcpx_alias, NULL, "xbox.mcpx.alias", mr_mcpx, 0, page_size);
-    memory_region_add_subregion(rom_memory__, -page_size, mr_mcpx_alias);
+    if (have_bootrom) {
+        //Add MCPX memory and alias it to 0xFFFFFE00 in Xbox memory
+        //FIXME, most of page is not mirrored properly and overlaying the ideal 512bytes is really slow
+        unsigned int page_size = 4096;
+        MemoryRegion *mr_mcpx = g_malloc(sizeof(MemoryRegion));
+        memory_region_init_ram(mr_mcpx, NULL, "xbox.mcpx", page_size, &err);
+        void *mcpx_data = memory_region_get_ram_ptr(mr_mcpx);
+        memcpy(mcpx_data + page_size - MCPX_SIZE, mcpx_raw, MCPX_SIZE);
+        MemoryRegion *mr_mcpx_alias = g_malloc(sizeof(MemoryRegion));
+        memory_region_init_alias(mr_mcpx_alias, NULL, "xbox.mcpx.alias", mr_mcpx, 0, page_size);
+        memory_region_add_subregion(rom_memory__, -page_size, mr_mcpx_alias);
+    }
 
     //Register Xenium Chip IO
     memory_region_init_io(&s->io, OBJECT(s), &xenium_io_ops, s, "xenium.io", 2);   // 0xEE & 0xEF
