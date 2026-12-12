@@ -29,6 +29,7 @@
 #include "hw/char/serial.h"
 #include "hw/isa/isa.h"
 #include "qapi/error.h"
+#include "system/reset.h"
 
 #define XENIUM_REGISTER_BASE 0xEE
 #define XENIUM_REGISTER0 0
@@ -92,6 +93,29 @@ static const uint8_t XeniumFlashCFI[] = {
     /* F0h */ 0x00, 0x00, 0x1E, 0x1E, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 };
 
+/* The erase sectors of the 29LV160 top-boot chip (device 0xC4). Its CFI table above lists the
+ * regions bottom-up (16K, 2x8K, 32K, 31x64K) with the top/bottom flag at 4Fh = 3 (top boot),
+ * which means the order is reversed: 31 64 KiB sectors from 0, then 32K, 8K, 8K, 16K at the top. */
+static void xenium_flash_sector(uint32_t addr, uint32_t *start, uint32_t *size)
+{
+    if (addr < 0x1F0000) {
+        *start = addr & ~0xFFFFu;
+        *size = 0x10000;
+    } else if (addr < 0x1F8000) {
+        *start = 0x1F0000;
+        *size = 0x8000;
+    } else if (addr < 0x1FA000) {
+        *start = 0x1F8000;
+        *size = 0x2000;
+    } else if (addr < 0x1FC000) {
+        *start = 0x1FA000;
+        *size = 0x2000;
+    } else {
+        *start = 0x1FC000;
+        *size = 0x4000;
+    }
+}
+
 typedef enum {
     XENIUM_MEMORY_STATE_NORMAL,
     XENIUM_MEMORY_STATE_CFI,
@@ -117,6 +141,7 @@ typedef struct XeniumState {
     unsigned short bank_control;    // determines flash address mask
 
     bool recovery;  // 0 is active
+    bool recovery_switch; // property "recovery": the switch is set, so every reset starts bank 10
 
     char *rom_file;
     XeniumMemoryState flash_state;
@@ -260,17 +285,18 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
         offset %= XeniumBank[s->bank_control].size;
         //Handle banking
         offset |= XeniumBank[s->bank_control].offset;
+        /* Programming only clears bits, as on the chip: erasing is the only way back to 1. */
         if (size == 1) {
             uint8_t *flash_mem = (uint8_t *)xenium_raw;
-            flash_mem[offset] = (uint8_t)value;
+            flash_mem[offset] &= (uint8_t)value;
         }
         else if (size == 2) {
             uint16_t *flash_mem = (uint16_t *)xenium_raw;
-            flash_mem[offset/2] = (uint16_t)value;
+            flash_mem[offset/2] &= (uint16_t)value;
         }
         else if (size == 4) {
             uint32_t *flash_mem = (uint32_t *)xenium_raw;
-            flash_mem[offset/4] = (uint32_t)value;
+            flash_mem[offset/4] &= (uint32_t)value;
         }
         else {
             DPRINTF("%s Unsupported write len %d\n", __FUNCTION__, size);
@@ -336,10 +362,21 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
             break;
         case 6:
             if(value == 0x30 && size == 1) {
-                DPRINTF("%s Entering Sector Erase State, Offset = %04llx\n", __FUNCTION__, offset);
-                
-                s->flash_state = XENIUM_MEMORY_STATE_SECTOR_ERASE;
+                /* The sector holding the address the bank maps this offset to, erased at once
+                 * (status reads then see erased data: DQ7 = 1, done). */
+                uint32_t addr = (uint32_t)(offset % XeniumBank[s->bank_control].size) | XeniumBank[s->bank_control].offset;
+                uint32_t start, length;
+                xenium_flash_sector(addr, &start, &length);
+                memset(xenium_raw + start, 0xFF, length);
+                DPRINTF("%s Sector Erase: flash %06x, %u bytes\n", __FUNCTION__, start, length);
+                s->flash_state = XENIUM_MEMORY_STATE_NORMAL;
             }
+            else if(offset == 0xAAAA && value == 0x10 && size == 1) {
+                memset(xenium_raw, 0xFF, XENIUM_FLASH_SIZE);
+                DPRINTF("%s Chip Erase\n", __FUNCTION__);
+                s->flash_state = XENIUM_MEMORY_STATE_NORMAL;
+            }
+            s->flash_cycle = 1;
             break;
     }
 }
@@ -351,6 +388,20 @@ static const MemoryRegionOps xenium_flash_ops = {
     .valid.max_access_size = 4,
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
+
+/* A system reset (the SMC's reset or power cycle) is the LPC reset: as OpenXenium's CPLD, the
+ * bank and LED registers keep their values, unless the recovery switch is set, which forces
+ * bank 10; the flash chip returns to reading data. */
+static void xenium_reset(void *opaque)
+{
+    XeniumState *s = opaque;
+    if (s->recovery_switch) {
+        s->bank_control = 10;
+    }
+    s->flash_state = XENIUM_MEMORY_STATE_NORMAL;
+    s->flash_cycle = 1;
+    DPRINTF("%s: reset, bank %d\n", __func__, s->bank_control);
+}
 
 static void xenium_realize(DeviceState *dev, Error **errp)
 {
@@ -382,8 +433,8 @@ static void xenium_realize(DeviceState *dev, Error **errp)
     }
 
     // default state
-    s->bank_control = 1;                         // bootloader
-    s->recovery = 1;                             // inactive
+    s->bank_control = s->recovery_switch ? 10 : 1; // the recovery switch forces bank 10 at power-on
+    s->recovery = !s->recovery_switch;           // 0xEF bit 7: 1 inactive
     s->led = 1;                                  // red
     s->flash_state = XENIUM_MEMORY_STATE_NORMAL; // Default flash state
     s->flash_cycle = 1;                          // Flash command cycle tracker
@@ -421,10 +472,13 @@ static void xenium_realize(DeviceState *dev, Error **errp)
     //Register Xenium Chip IO
     memory_region_init_io(&s->io, OBJECT(s), &xenium_io_ops, s, "xenium.io", 2);   // 0xEE & 0xEF
     isa_register_ioport(isa, &s->io, XENIUM_REGISTER_BASE);
+
+    qemu_register_reset(xenium_reset, s);
 }
 
 static const Property xenium_properties[] = {
     DEFINE_PROP_STRING("rom-path", XeniumState, rom_file),
+    DEFINE_PROP_BOOL("recovery", XeniumState, recovery_switch, false),
 };
 
 static const VMStateDescription vmstate_xenium = {
