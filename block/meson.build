@@ -42,7 +42,7 @@ block_ss.add(files(
   'chd.c',
   'cci.c',
   'lz4.c',
-), zstd, zlib)
+), zstd, zlib, libchdr)
 
 system_ss.add(when: 'CONFIG_TCG', if_true: files('blkreplay.c'))
 system_ss.add(files('block-ram-registrar.c'))

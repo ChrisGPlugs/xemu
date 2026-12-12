@@ -422,6 +422,13 @@ static void cci_close(BlockDriverState *bs)
     cci_clear(bs->opaque);
 }
 
+/* Whether str ends with suffix, ignoring case. */
+static bool strisend(const char *str, const char *suffix)
+{
+    size_t n = strlen(str), m = strlen(suffix);
+    return n >= m && g_ascii_strcasecmp(str + n - m, suffix) == 0;
+}
+
 static int cci_probe(const uint8_t *buf, int buf_size, const char *filename)
 {
     if (buf_size >= 4 && ldl_le_p(buf) == CCI_MAGIC_LE) {

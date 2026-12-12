@@ -1404,7 +1404,7 @@ static const char *xemu_disc_blockdrv_for_path(const char *path)
                 return "cci";
             } else if (g_ascii_strcasecmp(s, ".chd") == 0) {
                 return "chd";
-            }}
+            }
         }
     }
     return "raw";
