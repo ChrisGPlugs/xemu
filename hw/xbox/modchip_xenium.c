@@ -52,6 +52,9 @@ extern MemoryRegion *rom_memory__; //FIXME
 
 uint8_t xenium_raw[XENIUM_FLASH_SIZE];
 uint8_t mcpx_raw[MCPX_SIZE];
+/* The console's own flash (the TSOP), which bank 0 hands the LPC bus to: property "tsop-path". */
+#define TSOP_MAX_SIZE (1024 * 1024)
+static uint8_t tsop_raw[TSOP_MAX_SIZE];
 
 typedef struct XeniumBank {
     unsigned int offset;
@@ -144,6 +147,9 @@ typedef struct XeniumState {
     bool recovery_switch; // property "recovery": the switch is set, so every reset starts bank 10
 
     char *rom_file;
+    char *tsop_file;        // property "tsop-path": the TSOP's image (256 KiB to 1 MiB), mirrored; none: an erased TSOP
+    uint32_t tsop_size;     // its size, a power of two
+    bool tsop_boot;         // bank 0 was chosen: as OpenXenium's TSOPBOOT latch, the CPLD ignores the LPC bus until power-off
     XeniumMemoryState flash_state;
     unsigned char flash_cycle;
 } XeniumState;
@@ -158,6 +164,11 @@ static void xenium_io_write(void *opaque, hwaddr addr, uint64_t val,
 
     DPRINTF("%s: Write 0x%llX to IO register 0x%llX\n",
         __func__, val, XENIUM_REGISTER_BASE + addr);
+
+    if (s->tsop_boot) {
+        DPRINTF("%s: TSOP boot: the Xenium ignores the bus\n", __func__);
+        return;
+    }
 
     switch(addr) {
         case XENIUM_REGISTER0:
@@ -175,6 +186,12 @@ static void xenium_io_write(void *opaque, hwaddr addr, uint64_t val,
             DPRINTF("%s: Set Bank to %d, Offset: %08x, Size: %d bytes\n", __func__, s->bank_control,
                                                                           XeniumBank[s->bank_control].offset,
                                                                           flash_size);
+            if (s->bank_control == 0) {
+                /* OpenXenium: bank 0 sets TSOPBOOT at the next LPC cycle; the CPLD then stops decoding the bus
+                 * (memory and I/O alike) and releases D0 until it loses power. */
+                s->tsop_boot = true;
+                DPRINTF("%s: TSOP boot: the console's own flash from now on, until power-off\n", __func__);
+            }
 
         break;
         default: assert(false);
@@ -185,6 +202,10 @@ static uint64_t xenium_io_read(void *opaque, hwaddr addr, unsigned int size)
 {
     XeniumState *s = opaque;
     uint32_t val = 0;
+
+    if (s->tsop_boot) {
+        return 0xFF;    // nothing answers: the Xenium ignores the bus
+    }
 
     switch(addr) {
         case XENIUM_REGISTER0:
@@ -217,6 +238,15 @@ static const MemoryRegionOps xenium_io_ops = {
 static uint64_t flash_read(void *opaque, hwaddr offset, unsigned size)
 {
     XeniumState *s = opaque;
+    if (s->tsop_boot) {
+        /* The TSOP answers: its image mirrored over the window (erased when there is none). */
+        uint64_t v = 0;
+        for (unsigned i = 0; i < size; i++) {
+            uint8_t b = s->tsop_size ? tsop_raw[(offset + i) & (s->tsop_size - 1)] : 0xFF;
+            v |= (uint64_t)b << (8 * i);
+        }
+        return v;
+    }
     if(s->flash_state == XENIUM_MEMORY_STATE_NORMAL) {
         //Handle mirroring
         offset %= XeniumBank[s->bank_control].size;
@@ -267,6 +297,10 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
     XeniumState *s = opaque;
 
     DPRINTF("%s offset: %08x value: %02x size: %d, cycle: %d\n", __FUNCTION__, (uint32_t)offset, (uint8_t)value, size, s->flash_cycle);
+
+    if (s->tsop_boot) {
+        return;     // the TSOP is write-protected here; the Xenium's flash is out of reach
+    }
 
     // Reset (not while a program command waits for its data: that byte is data, whatever its value)
     if(offset == 0x00 && value == 0xF0 && size == 1 && s->flash_state != XENIUM_MEMORY_STATE_WRITE) {
@@ -395,12 +429,12 @@ static const MemoryRegionOps xenium_flash_ops = {
 static void xenium_reset(void *opaque)
 {
     XeniumState *s = opaque;
-    if (s->recovery_switch) {
+    if (s->recovery_switch && !s->tsop_boot) {  // TSOPBOOT outlives the LPC reset, and the switch then does nothing
         s->bank_control = 10;
     }
     s->flash_state = XENIUM_MEMORY_STATE_NORMAL;
     s->flash_cycle = 1;
-    DPRINTF("%s: reset, bank %d\n", __func__, s->bank_control);
+    DPRINTF("%s: reset, bank %d%s\n", __func__, s->bank_control, s->tsop_boot ? " (TSOP boot)" : "");
 }
 
 static void xenium_realize(DeviceState *dev, Error **errp)
@@ -431,6 +465,19 @@ static void xenium_realize(DeviceState *dev, Error **errp)
         close(fd);
         g_free(filename);
     }
+
+    // The TSOP's image: 256 KiB, 512 KiB or 1 MiB, mirrored over the window as a smaller chip is.
+    s->tsop_size = 0;
+    if (s->tsop_file && *s->tsop_file) {
+        int tfd = qemu_open(s->tsop_file, O_RDONLY | O_BINARY, NULL);
+        assert(tfd >= 0);
+        ssize_t got = read(tfd, tsop_raw, TSOP_MAX_SIZE);
+        close(tfd);
+        assert(got == 256 * 1024 || got == 512 * 1024 || got == TSOP_MAX_SIZE);
+        s->tsop_size = (uint32_t)got;
+    }
+    DPRINTF("%s: TSOP %s, %u bytes\n", __func__, s->tsop_size ? s->tsop_file : "none (erased)", s->tsop_size);
+    s->tsop_boot = false;
 
     // default state
     s->bank_control = s->recovery_switch ? 10 : 1; // the recovery switch forces bank 10 at power-on
@@ -479,6 +526,7 @@ static void xenium_realize(DeviceState *dev, Error **errp)
 static const Property xenium_properties[] = {
     DEFINE_PROP_STRING("rom-path", XeniumState, rom_file),
     DEFINE_PROP_BOOL("recovery", XeniumState, recovery_switch, false),
+    DEFINE_PROP_STRING("tsop-path", XeniumState, tsop_file),
 };
 
 static const VMStateDescription vmstate_xenium = {
