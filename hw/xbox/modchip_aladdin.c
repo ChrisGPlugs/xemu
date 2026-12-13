@@ -27,7 +27,8 @@
  * nothing, as on the chip. Chip erase is parallel mode only, so not here.
  *
  * Properties: rom-path (the 1 MiB image), size (1048576; the 2 MiB build is not modelled yet),
- * fail-sector (an address whose sector will not erase: a worn sector, for tests),
+ * fail-sector (an address whose sector will not erase: a worn sector, for tests), save-path (the flash
+ * saved there after writes, for tests),
  * tsop-path (the console's own flash, for a disabled chip), pad-h0 / pad-bt (true: grounded at
  * power-on), wp / tbl (false: the pin is low, writes refused).
  */
@@ -42,6 +43,7 @@
 #include "hw/loader.h"
 #include "hw/isa/isa.h"
 #include "qapi/error.h"
+#include "qemu/timer.h"
 #include "smbus.h"
 
 #define ALADDIN_IO_BASE 0xF700
@@ -93,6 +95,8 @@ typedef struct AladdinState {
     bool pad_bt;
     bool wp;                  /* WP# high: writes allowed below the top block */
     bool tbl;                 /* TBL# high: writes allowed in the top block */
+    char *save_file;          /* the flash written here, whole, half a second after its last write (for tests) */
+    QEMUTimer *save_timer;
     uint32_t fail_sector;     /* a flash address whose sector will not erase (a worn sector, for tests); 0xFFFFFFFF none */
 } AladdinState;
 
@@ -224,9 +228,25 @@ static void aladdin_erase(AladdinState *s, uint32_t address, uint32_t unit, cons
     fflush(stdout);
 }
 
+static void aladdin_save(void *opaque)
+{
+    AladdinState *s = opaque;
+    FILE *f = fopen(s->save_file, "wb");
+    if (f == NULL || fwrite(s->flash, 1, ALADDIN_FLASH_SIZE, f) != ALADDIN_FLASH_SIZE) {
+        printf("aladdin_flash: could not save the flash to %s\n", s->save_file);
+    }
+    if (f != NULL) {
+        fclose(f);
+    }
+    fflush(stdout);
+}
+
 static void aladdin_flash_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
 {
     AladdinState *s = opaque;
+    if (s->save_timer) {
+        timer_mod(s->save_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 500);
+    }
     if (s->disabled || size != 1) {
         return;         /* the LPC flash takes byte writes only */
     }
@@ -355,6 +375,10 @@ static void aladdin_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "modchip-aladdin: %s holds %zd bytes, not 1 MiB", s->rom_file, got);
         return;
     }
+    if (s->save_file && *s->save_file) {
+        s->save_timer = timer_new_ms(QEMU_CLOCK_REALTIME, aladdin_save, s);
+        aladdin_save(s);
+    }
 
     s->tsop = g_malloc(ALADDIN_TSOP_MAX_SIZE);
     s->tsop_size = 0;
@@ -404,6 +428,7 @@ static const Property aladdin_properties[] = {
     DEFINE_PROP_BOOL("wp", AladdinState, wp, true),
     DEFINE_PROP_BOOL("tbl", AladdinState, tbl, true),
     DEFINE_PROP_UINT32("fail-sector", AladdinState, fail_sector, 0xFFFFFFFF),
+    DEFINE_PROP_STRING("save-path", AladdinState, save_file),
 };
 
 static const VMStateDescription vmstate_aladdin = {
