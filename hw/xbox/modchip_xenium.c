@@ -183,6 +183,8 @@ typedef struct XeniumState {
                             // instead of back to rom-path
     QEMUTimer *save_timer;
     uint32_t fail_sector;   // property "fail-sector": a flash address whose sector will not erase (a worn sector, for tests); 0xFFFFFFFF none
+    bool genuine;           // property "genuine": a model of a genuine Xenium's lock: the flash protects 0x1C0000-0x1FFFFF
+    uint32_t refused_at;    // the last sector a protected program was refused in (one message per sector)
     bool tsop_boot;         // bank 0 was chosen: as OpenXenium's TSOPBOOT latch, the CPLD ignores the LPC bus until power-off
     XeniumMemoryState flash_state;
     unsigned char flash_cycle;
@@ -365,6 +367,15 @@ static void xenium_flash_mark_dirty(XeniumState *s)
     }
 }
 
+/* The genuine model: sectors from 0x1C0000 up are protected, as the flash's sector protection would hold them. An
+ * erase or program there ends at once and changes nothing; autoselect reports them protected. An approximation of the
+ * real chip's lock, for tests: the real rules come from OMOS's diagnostic on a genuine Xenium. */
+#define XENIUM_GENUINE_PROTECTED_START 0x1C0000
+static bool xenium_protected(XeniumState *s, uint32_t addr)
+{
+    return s->genuine && addr >= XENIUM_GENUINE_PROTECTED_START;
+}
+
 static uint64_t flash_read(void *opaque, hwaddr offset, unsigned size)
 {
     XeniumState *s = opaque;
@@ -411,7 +422,9 @@ static uint64_t flash_read(void *opaque, hwaddr offset, unsigned size)
     }
 
     if(s->flash_state == XENIUM_MEMORY_STATE_AUTOSELECT) {
-        switch (offset) {
+        /* Byte mode: the low address bits pick the field; 04h is the protect status of the sector the high bits address. */
+        uint32_t addr = (uint32_t)(offset % XeniumBank[s->bank_control].size) | XeniumBank[s->bank_control].offset;
+        switch (offset & 0xFF) {
             case 0:
                 DPRINTF("%s Sending Manufacturer ID %02x\n", __FUNCTION__, XENIUM_FLASH_MANUF_ID);
                 XFLOG("READ   AUTOSELECT manufacturer id -> 0x%02x", XENIUM_FLASH_MANUF_ID);
@@ -424,6 +437,8 @@ static uint64_t flash_read(void *opaque, hwaddr offset, unsigned size)
                 DPRINTF("%s Sending Device ID %02x\n", __FUNCTION__, XENIUM_FLASH_DEV_ID);
                 XFLOG("READ   AUTOSELECT device id (off %u) -> 0x%02x", (uint32_t)offset, XENIUM_FLASH_DEV_ID);
                 return XENIUM_FLASH_DEV_ID;
+            case 4:
+                return xenium_protected(s, addr) ? 1 : 0;
         }
         DPRINTF("%s Invalid Chip ID offset: %08x\n", __FUNCTION__, (uint32_t)offset);
         XFLOG("READ   AUTOSELECT unknown offset 0x%06x -> 0x00", (uint32_t)offset);
@@ -476,7 +491,16 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
         //Handle banking
         offset |= XeniumBank[s->bank_control].offset;
         /* Programming only clears bits, as on the chip: erasing is the only way back to 1. */
-        if (size == 1) {
+        if (xenium_protected(s, (uint32_t)offset)) {
+            uint32_t start, length;
+            xenium_flash_sector((uint32_t)offset, &start, &length);
+            if (s->refused_at != start) {
+                printf("xenium_flash: program in sector %06x refused (genuine: protected)\n", start);
+                fflush(stdout);
+                s->refused_at = start;
+            }
+        }
+        else if (size == 1) {
             uint8_t *flash_mem = (uint8_t *)xenium_raw;
             G_GNUC_UNUSED uint8_t old = flash_mem[offset];
             flash_mem[offset] &= (uint8_t)value;
@@ -608,6 +632,9 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
                 if (s->fail_sector >= start && s->fail_sector - start < length) {
                     printf("xenium_flash: sector erase %06x failed (fail-sector)\n", start);
                     fflush(stdout);
+                } else if (xenium_protected(s, start)) {
+                    printf("xenium_flash: sector erase %06x refused (genuine: protected)\n", start);
+                    fflush(stdout);
                 } else {
                     memset(xenium_raw + start, 0xFF, length);
                 }
@@ -622,7 +649,8 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
                 s->flash_cycle = 1;
             }
             else if(cmd == 0xAAA && value == 0x10 && size == 1) {
-                memset(xenium_raw, 0xFF, XENIUM_FLASH_SIZE);
+                /* A chip erase skips protected sectors, as the chip does. */
+                memset(xenium_raw, 0xFF, s->genuine ? XENIUM_GENUINE_PROTECTED_START : XENIUM_FLASH_SIZE);
                 DPRINTF("%s Chip Erase\n", __FUNCTION__);
                 XFLOG("CMD    chip-erase confirm (10)");
                 xenium_flash_mark_dirty(s);
@@ -805,6 +833,7 @@ static const Property xenium_properties[] = {
     DEFINE_PROP_BOOL("recovery", XeniumState, recovery_switch, false),
     DEFINE_PROP_STRING("tsop-path", XeniumState, tsop_file),
     DEFINE_PROP_UINT32("fail-sector", XeniumState, fail_sector, 0xFFFFFFFF),
+    DEFINE_PROP_BOOL("genuine", XeniumState, genuine, false),
     DEFINE_PROP_STRING("save-path", XeniumState, save_file),
 };
 
