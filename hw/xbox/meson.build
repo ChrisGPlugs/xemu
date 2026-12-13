@@ -23,6 +23,7 @@ specific_ss.add(files(
 	'lcd_hd44780.c',
 	'lcd_xecuter.c',
 	'lcd_smartxx.c',
+	'modchip_aladdin.c',
 	))
 subdir('nv2a')
 subdir('mcpx')
