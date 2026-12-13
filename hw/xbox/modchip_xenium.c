@@ -185,6 +185,8 @@ typedef struct XeniumState {
     uint32_t fail_sector;   // property "fail-sector": a flash address whose sector will not erase (a worn sector, for tests); 0xFFFFFFFF none
     bool genuine;           // property "genuine": a model of a genuine Xenium's lock: the flash protects 0x1C0000-0x1FFFFF
     uint32_t refused_at;    // the last sector a protected program was refused in (one message per sector)
+    uint32_t misdirect_sector;  // property "misdirect-sector": erases and programs in the sector holding this address
+    uint32_t misdirect_to;      // land at the same offset from "misdirect-to" instead (tests a write that goes astray)
     bool tsop_boot;         // bank 0 was chosen: as OpenXenium's TSOPBOOT latch, the CPLD ignores the LPC bus until power-off
     XeniumMemoryState flash_state;
     unsigned char flash_cycle;
@@ -376,6 +378,26 @@ static bool xenium_protected(XeniumState *s, uint32_t addr)
     return s->genuine && addr >= XENIUM_GENUINE_PROTECTED_START;
 }
 
+/* The misdirect test property: an erase or program aimed at the sector holding misdirect_sector lands as far into the
+ * sector at misdirect_to instead, as a chip whose writes go to another place than its reads would. */
+static uint32_t xenium_misdirect(XeniumState *s, uint32_t addr)
+{
+    uint32_t start, length;
+    if (s->misdirect_sector == 0xFFFFFFFF)
+        return addr;
+    xenium_flash_sector(s->misdirect_sector, &start, &length);
+    if (addr < start || addr - start >= length)
+        return addr;
+    uint32_t to = s->misdirect_to + (addr - start);
+    static uint32_t told = 0xFFFFFFFF;
+    if (told != start) {
+        printf("xenium_flash: writes to sector %06x land at %06x (misdirect)\n", start, s->misdirect_to);
+        fflush(stdout);
+        told = start;
+    }
+    return to < XENIUM_FLASH_SIZE ? to : addr;
+}
+
 static uint64_t flash_read(void *opaque, hwaddr offset, unsigned size)
 {
     XeniumState *s = opaque;
@@ -490,6 +512,7 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
         offset %= XeniumBank[s->bank_control].size;
         //Handle banking
         offset |= XeniumBank[s->bank_control].offset;
+        offset = xenium_misdirect(s, (uint32_t)offset);
         /* Programming only clears bits, as on the chip: erasing is the only way back to 1. */
         if (xenium_protected(s, (uint32_t)offset)) {
             uint32_t start, length;
@@ -627,6 +650,7 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
             if(value == 0x30 && size == 1) {
                 /* The sector holding the address the bank maps this offset to. */
                 uint32_t addr = (uint32_t)(offset % XeniumBank[s->bank_control].size) | XeniumBank[s->bank_control].offset;
+                addr = xenium_misdirect(s, addr);
                 uint32_t start, length;
                 xenium_flash_sector(addr, &start, &length);
                 if (s->fail_sector >= start && s->fail_sector - start < length) {
@@ -834,6 +858,8 @@ static const Property xenium_properties[] = {
     DEFINE_PROP_STRING("tsop-path", XeniumState, tsop_file),
     DEFINE_PROP_UINT32("fail-sector", XeniumState, fail_sector, 0xFFFFFFFF),
     DEFINE_PROP_BOOL("genuine", XeniumState, genuine, false),
+    DEFINE_PROP_UINT32("misdirect-sector", XeniumState, misdirect_sector, 0xFFFFFFFF),
+    DEFINE_PROP_UINT32("misdirect-to", XeniumState, misdirect_to, 0),
     DEFINE_PROP_STRING("save-path", XeniumState, save_file),
 };
 
