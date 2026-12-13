@@ -17,6 +17,7 @@ specific_ss.add(files(
 	'xblc.c',
 	'xid-gamepad.c',
     'modchip_xenium.c',
+    'modchip_aladdin.c',
 	))
 subdir('nv2a')
 subdir('mcpx')
