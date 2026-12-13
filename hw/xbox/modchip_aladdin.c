@@ -27,6 +27,7 @@
  * nothing, as on the chip. Chip erase is parallel mode only, so not here.
  *
  * Properties: rom-path (the 1 MiB image), size (1048576; the 2 MiB build is not modelled yet),
+ * fail-sector (an address whose sector will not erase: a worn sector, for tests),
  * tsop-path (the console's own flash, for a disabled chip), pad-h0 / pad-bt (true: grounded at
  * power-on), wp / tbl (false: the pin is low, writes refused).
  */
@@ -92,6 +93,7 @@ typedef struct AladdinState {
     bool pad_bt;
     bool wp;                  /* WP# high: writes allowed below the top block */
     bool tbl;                 /* TBL# high: writes allowed in the top block */
+    uint32_t fail_sector;     /* a flash address whose sector will not erase (a worn sector, for tests); 0xFFFFFFFF none */
 } AladdinState;
 
 #define ALADDIN_DEVICE(obj) OBJECT_CHECK(AladdinState, (obj), "modchip-aladdin")
@@ -213,6 +215,8 @@ static void aladdin_erase(AladdinState *s, uint32_t address, uint32_t unit, cons
     if (!aladdin_writable(s, start)) {
         printf("aladdin_flash: %s erase at %06x refused (%s low)\n", what, start,
                start >= ALADDIN_FLASH_SIZE - ALADDIN_BLOCK_SIZE ? "TBL#" : "WP#");
+    } else if (s->fail_sector >= start && s->fail_sector - start < unit) {
+        printf("aladdin_flash: %s erase %06x failed (fail-sector)\n", what, start);
     } else {
         memset(s->flash + start, 0xFF, unit);
         printf("aladdin_flash: %s erase %06x, %u bytes\n", what, start, unit);
@@ -399,6 +403,7 @@ static const Property aladdin_properties[] = {
     DEFINE_PROP_BOOL("pad-bt", AladdinState, pad_bt, false),
     DEFINE_PROP_BOOL("wp", AladdinState, wp, true),
     DEFINE_PROP_BOOL("tbl", AladdinState, tbl, true),
+    DEFINE_PROP_UINT32("fail-sector", AladdinState, fail_sector, 0xFFFFFFFF),
 };
 
 static const VMStateDescription vmstate_aladdin = {

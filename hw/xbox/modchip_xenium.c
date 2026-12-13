@@ -179,6 +179,7 @@ typedef struct XeniumState {
     char *rom_file;
     char *tsop_file;        // property "tsop-path": the TSOP's image (256 KiB to 1 MiB), mirrored; none: an erased TSOP
     uint32_t tsop_size;     // its size, a power of two
+    uint32_t fail_sector;   // property "fail-sector": a flash address whose sector will not erase (a worn sector, for tests); 0xFFFFFFFF none
     bool tsop_boot;         // bank 0 was chosen: as OpenXenium's TSOPBOOT latch, the CPLD ignores the LPC bus until power-off
     XeniumMemoryState flash_state;
     unsigned char flash_cycle;
@@ -581,7 +582,12 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
                 uint32_t addr = (uint32_t)(offset % XeniumBank[s->bank_control].size) | XeniumBank[s->bank_control].offset;
                 uint32_t start, length;
                 xenium_flash_sector(addr, &start, &length);
-                memset(xenium_raw + start, 0xFF, length);
+                if (s->fail_sector >= start && s->fail_sector - start < length) {
+                    printf("xenium_flash: sector erase %06x failed (fail-sector)\n", start);
+                    fflush(stdout);
+                } else {
+                    memset(xenium_raw + start, 0xFF, length);
+                }
                 DPRINTF("%s Sector Erase: flash %06x, %u bytes\n", __FUNCTION__, start, length);
                 XFLOG("CMD    sector-erase confirm (30) bank-rel 0x%06x -> sector 0x%06x size=%uK",
                       (uint32_t)offset, start, length / 1024);
@@ -771,6 +777,7 @@ static const Property xenium_properties[] = {
     DEFINE_PROP_STRING("rom-path", XeniumState, rom_file),
     DEFINE_PROP_BOOL("recovery", XeniumState, recovery_switch, false),
     DEFINE_PROP_STRING("tsop-path", XeniumState, tsop_file),
+    DEFINE_PROP_UINT32("fail-sector", XeniumState, fail_sector, 0xFFFFFFFF),
 };
 
 static const VMStateDescription vmstate_xenium = {
