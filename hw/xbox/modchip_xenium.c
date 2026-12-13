@@ -30,6 +30,7 @@
 #include "hw/isa/isa.h"
 #include "qapi/error.h"
 #include "system/reset.h"
+#include "qemu/timer.h"
 
 #define XENIUM_REGISTER_BASE 0xEE
 #define XENIUM_REGISTER0 0
@@ -149,6 +150,8 @@ typedef struct XeniumState {
     char *rom_file;
     char *tsop_file;        // property "tsop-path": the TSOP's image (256 KiB to 1 MiB), mirrored; none: an erased TSOP
     uint32_t tsop_size;     // its size, a power of two
+    char *save_file;        // property "save-path": the flash written here, whole, half a second after its last write (for tests)
+    QEMUTimer *save_timer;
     uint32_t fail_sector;   // property "fail-sector": a flash address whose sector will not erase (a worn sector, for tests); 0xFFFFFFFF none
     bool tsop_boot;         // bank 0 was chosen: as OpenXenium's TSOPBOOT latch, the CPLD ignores the LPC bus until power-off
     XeniumMemoryState flash_state;
@@ -292,10 +295,26 @@ static uint64_t flash_read(void *opaque, hwaddr offset, unsigned size)
     return 0;
 }
 
+static void xenium_save(void *opaque)
+{
+    XeniumState *s = opaque;
+    FILE *f = fopen(s->save_file, "wb");
+    if (f == NULL || fwrite(xenium_raw, 1, XENIUM_FLASH_SIZE, f) != XENIUM_FLASH_SIZE) {
+        printf("xenium_flash: could not save the flash to %s\n", s->save_file);
+    }
+    if (f != NULL) {
+        fclose(f);
+    }
+    fflush(stdout);
+}
+
 static void flash_write(void *opaque, hwaddr offset, uint64_t value,
         unsigned int size)
 {
     XeniumState *s = opaque;
+    if (s->save_timer) {
+        timer_mod(s->save_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 500);
+    }
 
     DPRINTF("%s offset: %08x value: %02x size: %d, cycle: %d\n", __FUNCTION__, (uint32_t)offset, (uint8_t)value, size, s->flash_cycle);
 
@@ -454,6 +473,10 @@ static void xenium_realize(DeviceState *dev, Error **errp)
     assert(fd >= 0);
     read(fd, xenium_raw, XENIUM_FLASH_SIZE);
     close(fd);
+    if (s->save_file && *s->save_file) {
+        s->save_timer = timer_new_ms(QEMU_CLOCK_REALTIME, xenium_save, s);
+        xenium_save(s);
+    }
 
     //Read MCPX Dump (512 bytes)
     const char *bootrom_file =
@@ -534,6 +557,7 @@ static const Property xenium_properties[] = {
     DEFINE_PROP_BOOL("recovery", XeniumState, recovery_switch, false),
     DEFINE_PROP_STRING("tsop-path", XeniumState, tsop_file),
     DEFINE_PROP_UINT32("fail-sector", XeniumState, fail_sector, 0xFFFFFFFF),
+    DEFINE_PROP_STRING("save-path", XeniumState, save_file),
 };
 
 static const VMStateDescription vmstate_xenium = {
