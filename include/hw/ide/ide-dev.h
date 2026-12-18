@@ -138,6 +138,9 @@ struct IDEState {
     int smart_errors;
     uint8_t smart_selftest_count;
     uint8_t *smart_selftest_data;
+    /* ATA security (ide-hd property "security-state"): NULL when not modelled */
+    struct AtaSecurity *security;
+    uint8_t security_cmd;   /* the security command whose block is being received */
     /* AHCI */
     int ncq_queues;
 };
@@ -156,6 +159,7 @@ struct IDEDevice {
     char *serial;
     char *model;
     bool locked;
+    char *security_state;   /* ide-hd "security-state": the ATA security model's state file (hw/ide/ata-security.c) */
     uint64_t wwn;
     /*
      * 0x0000        - rotation rate not reported

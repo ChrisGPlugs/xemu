@@ -23,6 +23,7 @@
 #include "qemu/error-report.h"
 #include "qemu/module.h"
 #include "hw/ide/ide-dev.h"
+#include "ata-security.h"
 #include "system/block-backend.h"
 #include "system/blockdev.h"
 #include "system/system.h"
@@ -124,6 +125,13 @@ void ide_dev_initfn(IDEDevice *dev, IDEDriveKind kind, Error **errp)
         return;
     }
 
+    if (kind == IDE_HD && dev->security_state && *dev->security_state) {
+        s->security = ata_security_open(dev->security_state, errp);
+        if (!s->security) {
+            return;
+        }
+    }
+
     if (!dev->version) {
         dev->version = g_strdup(s->version);
     }
@@ -198,6 +206,7 @@ static const Property ide_hd_properties[] = {
     DEFINE_PROP_BIOS_CHS_TRANS("bios-chs-trans",
                 IDEDrive, dev.chs_trans, BIOS_ATA_TRANSLATION_AUTO),
     DEFINE_PROP_UINT16("rotation_rate", IDEDrive, dev.rotation_rate, 0),
+    DEFINE_PROP_STRING("security-state", IDEDrive, dev.security_state),
 };
 
 static void ide_hd_class_init(ObjectClass *klass, const void *data)
