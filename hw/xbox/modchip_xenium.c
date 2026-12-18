@@ -158,6 +158,8 @@ typedef struct XeniumState {
     uint32_t misdirect_sector;  // property "misdirect-sector": erases and programs in the sector holding this address
     uint32_t misdirect_to;      // land at the same offset from "misdirect-to" instead (tests a write that goes astray)
     bool tsop_boot;         // bank 0 was chosen: as OpenXenium's TSOPBOOT latch, the CPLD ignores the LPC bus until power-off
+    uint32_t boot_bank;     // property "boot-bank": the bank at power-on instead of the bootloader's (0: the TSOP boots, for a
+                            // BIOS in tsop-path, as a console whose Xenium boots its own flash); 0xFFFFFFFF: as the CPLD does
     XeniumMemoryState flash_state;
     unsigned char flash_cycle;
 } XeniumState;
@@ -562,6 +564,15 @@ static void xenium_realize(DeviceState *dev, Error **errp)
 
     // default state
     s->bank_control = s->recovery_switch ? 10 : 1; // the recovery switch forces bank 10 at power-on
+    if (s->boot_bank != 0xFFFFFFFF) {
+        if (s->boot_bank > 10) {
+            error_setg(errp, "modchip-xenium: boot-bank must be 0-10");
+            return;
+        }
+        s->bank_control = s->boot_bank;
+        s->tsop_boot = s->boot_bank == 0;
+        DPRINTF("%s: power-on bank %u%s\n", __func__, s->boot_bank, s->tsop_boot ? " (TSOP boot)" : "");
+    }
     s->recovery = !s->recovery_switch;           // 0xEF bit 7: 1 inactive
     s->led = 1;                                  // red
     s->flash_state = XENIUM_MEMORY_STATE_NORMAL; // Default flash state
@@ -613,6 +624,7 @@ static const Property xenium_properties[] = {
     DEFINE_PROP_UINT32("misdirect-sector", XeniumState, misdirect_sector, 0xFFFFFFFF),
     DEFINE_PROP_UINT32("misdirect-to", XeniumState, misdirect_to, 0),
     DEFINE_PROP_STRING("save-path", XeniumState, save_file),
+    DEFINE_PROP_UINT32("boot-bank", XeniumState, boot_bank, 0xFFFFFFFF),
 };
 
 static const VMStateDescription vmstate_xenium = {

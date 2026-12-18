@@ -42,6 +42,7 @@
 #include "system/replay.h"
 #include "system/runstate.h"
 #include "ide-internal.h"
+#include "ata-security.h"
 #include "trace.h"
 
 /* These values were based on a Seagate ST3500418AS but have been modified
@@ -246,6 +247,10 @@ static void ide_identify(IDEState *s)
 
 fill_buffer:
     memcpy(s->io_buffer, p, sizeof(s->identify_data));
+    if (s->security) {
+        /* the security status as it is now, not as the identify data was first made */
+        put_le16((uint16_t *)s->io_buffer + 128, ata_security_word(s->security));
+    }
 }
 
 static void ide_atapi_identify(IDEState *s)
@@ -1815,8 +1820,15 @@ static bool cmd_packet(IDEState *s, uint8_t cmd)
     return false;
 }
 
+/* SECURITY SET PASSWORD, UNLOCK, DISABLE PASSWORD: the 512-byte block, then ide_security_cmd. Without the security
+ * model (no ide-hd security-state) only UNLOCK is taken, and any password unlocks, as before. */
 static bool cmd_security_unlock(IDEState *s, uint8_t cmd)
 {
+    if (!s->security && cmd != WIN_SECURITY_UNLOCK) {
+        ide_abort_command(s);
+        return true;
+    }
+    s->security_cmd = cmd;
     s->error = 0;
     s->status = READY_STAT | SEEK_STAT;
     ide_transfer_start(s, s->io_buffer, 512,
@@ -2159,7 +2171,23 @@ static const struct {
     [CFA_WEAR_LEVEL]              = { cmd_cfa_erase_sectors, HD_CFA_OK | SET_DSC },
     [WIN_READ_NATIVE_MAX]         = { cmd_read_native_max, HD_CFA_OK | SET_DSC },
     [WIN_SECURITY_UNLOCK]         = { cmd_security_unlock, ALL_OK | SET_DSC },
+    [WIN_SECURITY_SET_PASS]       = { cmd_security_unlock, HD_OK | SET_DSC },
+    [WIN_SECURITY_DISABLE]        = { cmd_security_unlock, HD_OK | SET_DSC },
 };
+
+/* The commands a drive locked by ATA security aborts: those that read or write the medium. */
+static bool ide_cmd_reads_or_writes_media(uint32_t cmd)
+{
+    switch (cmd) {
+    case WIN_READ: case WIN_READ_ONCE: case WIN_READ_EXT: case WIN_READDMA: case WIN_READDMA_ONCE: case WIN_READDMA_EXT:
+    case WIN_MULTREAD: case WIN_MULTREAD_EXT: case WIN_VERIFY: case WIN_VERIFY_ONCE: case WIN_VERIFY_EXT:
+    case WIN_WRITE: case WIN_WRITE_ONCE: case WIN_WRITE_EXT: case WIN_WRITEDMA: case WIN_WRITEDMA_ONCE: case WIN_WRITEDMA_EXT:
+    case WIN_MULTWRITE: case WIN_MULTWRITE_EXT: case WIN_WRITE_VERIFY: case CFA_WRITE_SECT_WO_ERASE: case CFA_WRITE_MULTI_WO_ERASE:
+        return true;
+    default:
+        return false;
+    }
+}
 
 static bool ide_cmd_permitted(IDEState *s, uint32_t cmd)
 {
@@ -2189,6 +2217,13 @@ void ide_bus_exec_cmd(IDEBus *bus, uint32_t val)
     }
 
     if (!ide_cmd_permitted(s, val)) {
+        ide_abort_command(s);
+        ide_bus_set_irq(s->bus);
+        return;
+    }
+
+    /* A drive locked by ATA security reads and writes nothing until it is unlocked. */
+    if (s->security && ata_security_locked(s->security) && ide_cmd_reads_or_writes_media(val)) {
         ide_abort_command(s);
         ide_bus_set_irq(s->bus);
         return;
@@ -2558,6 +2593,15 @@ static void ide_dummy_transfer_stop(IDEState *s)
 
 static void ide_security_cmd(IDEState *s)
 {
+    if (s->security) {
+        bool done = ata_security_execute(s->security, s->security_cmd, s->io_buffer);
+        ide_transfer_stop(s);
+        s->error = done ? 0 : ABRT_ERR;
+        s->status = READY_STAT | SEEK_STAT | (done ? 0 : ERR_STAT);
+        ide_bus_set_irq(s->bus);
+        return;
+    }
+
     /* XXX: Actually verify the password... */
 
     put_le16((uint16_t *)s->identify_data + 128, (1 << 1) | 1);
