@@ -53,7 +53,15 @@ typedef struct Rig {
     uint8_t *flash;     /* what the image holds */
 } Rig;
 
+static void rig_start_full(Rig *r, const char *extra, const char *args);
+
 static void rig_start(Rig *r, const char *extra)
+{
+    rig_start_full(r, extra, NULL);
+}
+
+/* Start xemu with the fixture as the flash; `extra` are more device properties, `args` more command-line arguments. */
+static void rig_start_full(Rig *r, const char *extra, const char *args)
 {
     GError *err = NULL;
     r->dir = g_dir_make_tmp("xenium-test-XXXXXX", &err);
@@ -75,8 +83,8 @@ static void rig_start(Rig *r, const char *extra)
     g_file_set_contents(toml, settings, -1, &err);
     g_assert_no_error(err);
 
-    r->qts = qtest_initf("-config_path %s -machine xbox -display none -device modchip-xenium,rom-path=%s%s%s",
-                         toml, r->image, extra ? "," : "", extra ? extra : "");
+    r->qts = qtest_initf("-config_path %s -machine xbox -display none -device modchip-xenium,rom-path=%s%s%s %s",
+                         toml, r->image, extra ? "," : "", extra ? extra : "", args ? args : "");
     g_free(settings);
     g_free(eeprom);
     g_free(toml);
@@ -661,21 +669,30 @@ static void test_invalid_sequences(void)
 
 /* ---- Configurations the device must refuse ---- */
 
-/* Start QEMU with these device properties and expect it to fail at once, naming the problem. */
-static void expect_refused(const char *props, const char *message)
+/* Start QEMU with a flash image of image_size bytes (and a TSOP image of tsop_size bytes, if not 0), these device
+ * properties and, if given, an -incoming URI, and expect it to fail at once, naming the problem. */
+static void expect_refused_full(gsize image_size, gsize tsop_size, const char *props, const char *incoming,
+                                const char *message)
 {
     g_autofree char *dir = g_dir_make_tmp("xenium-test-XXXXXX", NULL);
     g_autofree char *image = g_build_filename(dir, "flash.bin", NULL);
     g_autofree char *toml = g_build_filename(dir, "xemu.toml", NULL);
     g_autofree char *eeprom = g_build_filename(dir, "eeprom.bin", NULL);
-    g_autofree char *zero = g_malloc0(FLASH_SIZE);
-    g_assert_true(g_file_set_contents(image, zero, FLASH_SIZE, NULL));
+    g_autofree char *tsop = g_build_filename(dir, "tsop.bin", NULL);
+    g_autofree char *zero = g_malloc0(MAX(image_size, tsop_size) + 1);
+    g_assert_true(g_file_set_contents(image, zero, image_size, NULL));
+    if (tsop_size) {
+        g_assert_true(g_file_set_contents(tsop, zero, tsop_size, NULL));
+    }
     g_autofree char *settings = g_strdup_printf("[sys.files]\nbootrom_path = ''\nflashrom_path = ''\n"
                                                 "eeprom_path = '%s'\nhdd_path = ''\ndvd_path = ''\n", eeprom);
     g_assert_true(g_file_set_contents(toml, settings, -1, NULL));
-    g_autofree char *device = g_strdup_printf("modchip-xenium,rom-path=%s,%s", image, props);
+    g_autofree char *device = g_strdup_printf("modchip-xenium,rom-path=%s%s%s%s%s", image,
+                                              tsop_size ? ",tsop-path=" : "", tsop_size ? tsop : "",
+                                              props ? "," : "", props ? props : "");
     const char *argv[] = { qtest_qemu_binary(NULL), "-config_path", toml, "-machine", "xbox", "-display", "none",
-                           "-accel", "qtest", "-qtest", "null", "-device", device, NULL };
+                           "-accel", "qtest", "-qtest", "null", "-device", device,
+                           incoming ? "-incoming" : NULL, incoming, NULL };
     GPid pid;
     gint err_fd;
     g_assert_true(g_spawn_async_with_pipes(NULL, (char **)argv, NULL, G_SPAWN_DO_NOT_REAP_CHILD |
@@ -709,9 +726,15 @@ static void expect_refused(const char *props, const char *message)
     }
     g_string_free(err, true);
     unlink(image);
+    unlink(tsop);
     unlink(toml);
     unlink(eeprom);
     rmdir(dir);
+}
+
+static void expect_refused(const char *props, const char *message)
+{
+    expect_refused_full(FLASH_SIZE, 0, props, NULL, message);
 }
 
 static void test_refused_configurations(void)
@@ -722,6 +745,123 @@ static void test_refused_configurations(void)
     expect_refused("cpld-write-deny=1F8000", "cpld-write-deny range '1F8000'");
     expect_refused("cpld-write-deny=1FFFFF-1F8000", "cpld-write-deny range");
     expect_refused("cpld-write-deny=1F8000-200000", "cpld-write-deny range");
+}
+
+/* ---- Gate 5: images, persistence, snapshots ---- */
+
+/* Malformed image lengths are refused at start, never read short or padded. */
+static void test_image_lengths(void)
+{
+    expect_refused_full(FLASH_SIZE - 1, 0, NULL, NULL, "bytes; a Xenium flash image is 2097152");
+    expect_refused_full(FLASH_SIZE + 1, 0, NULL, NULL, "bytes; a Xenium flash image is 2097152");
+    expect_refused_full(0x100000, 0, NULL, NULL, "bytes; a Xenium flash image is 2097152");
+    expect_refused_full(FLASH_SIZE, 300000, NULL, NULL, "a TSOP image is 256 KiB, 512 KiB or 1 MiB");
+    expect_refused_full(FLASH_SIZE, 0, "rom-path=", NULL, "rom-path (a 2 MiB flash image) is required");
+}
+
+/* save-path gets the whole flash after writes; the image given in rom-path is never written (an isolated copy). */
+static void test_save_path(void)
+{
+    Rig r;
+    GError *err = NULL;
+    g_autofree char *dir = g_dir_make_tmp("xenium-save-XXXXXX", &err);
+    g_assert_no_error(err);
+    g_autofree char *saved = g_build_filename(dir, "saved.bin", NULL);
+    g_autofree char *props = g_strdup_printf("profile=openxenium-legacy,save-path=%s", saved);
+    rig_start(&r, props);
+
+    const uint32_t p = 0x0A1234;
+    uint8_t val = r.flash[p] & 0x3C;
+    g_assert_cmphex(val, !=, r.flash[p]);
+    select_bank(&r, 9);
+    unlock(&r, 0xA0);
+    qtest_writeb(r.qts, WINDOW + p, val);
+
+    /* The device saves half a second after the last write (realtime clock). */
+    gchar *got = NULL;
+    gsize len = 0;
+    bool seen = false;
+    for (int i = 0; i < 100 && !seen; i++) {
+        g_usleep(100 * 1000);
+        g_free(got);
+        got = NULL;
+        seen = g_file_get_contents(saved, &got, &len, NULL) && len == FLASH_SIZE && (uint8_t)got[p] == val;
+    }
+    g_assert_true(seen);
+    r.flash[p] = val;
+    g_assert_cmpmem(got, len, r.flash, FLASH_SIZE);     /* exactly one byte differs from the fixture */
+    g_free(got);
+
+    gchar *image = NULL;
+    g_assert_true(g_file_get_contents(r.image, &image, &len, NULL));
+    g_assert_cmphex((uint8_t)image[p], ==, fixture_byte(p));   /* rom-path untouched */
+    g_free(image);
+    rig_stop(&r);
+    unlink(saved);
+    rmdir(dir);
+}
+
+static void wait_migration(QTestState *qts)
+{
+    for (int i = 0; i < 600; i++) {
+        QDict *rsp = qtest_qmp(qts, "{ 'execute': 'query-migrate' }");
+        QDict *ret = qdict_get_qdict(rsp, "return");
+        const char *status = ret && qdict_haskey(ret, "status") ? qdict_get_str(ret, "status") : "";
+        bool done = !strcmp(status, "completed");
+        bool failed = !strcmp(status, "failed");
+        qobject_unref(rsp);
+        if (done) {
+            return;
+        }
+        g_assert_false(failed);
+        g_usleep(100 * 1000);
+    }
+    g_assert_not_reached();
+}
+
+/* A snapshot taken mid-command keeps everything the guest can observe next: the bank, the latched stale nibble, the
+ * flash in autoselect mode and a programmed byte. A device of another profile refuses it. */
+static void test_snapshot(void)
+{
+    Rig a, b;
+    GError *err = NULL;
+    g_autofree char *dir = g_dir_make_tmp("xenium-snap-XXXXXX", &err);
+    g_assert_no_error(err);
+    g_autofree char *file = g_build_filename(dir, "state.bin", NULL);
+    g_autofree char *uri = g_strdup_printf("file:%s", file);
+
+    rig_start(&a, "profile=openxenium-legacy");
+    const uint32_t p = 0x0B4321;
+    uint8_t val = a.flash[p] & 0x5A;
+    g_assert_cmphex(val, !=, a.flash[p]);
+    select_bank(&a, 9);
+    unlock(&a, 0xA0);
+    qtest_writeb(a.qts, WINDOW + p, val);
+    select_bank(&a, 5);
+    unlock(&a, 0x90);
+    g_assert_cmphex(qtest_readb(a.qts, WINDOW + 2), ==, 0xC4);
+    qtest_readb(a.qts, WINDOW + 0xF);   /* leaves nibble F latched: a fresh device (nibble 0) would answer FF first */
+    qtest_qmp_assert_success(a.qts, "{ 'execute': 'migrate', 'arguments': { 'uri': %s } }", uri);
+    wait_migration(a.qts);
+    rig_stop(&a);
+
+    g_autofree char *incoming = g_strdup_printf("-incoming %s", uri);
+    rig_start_full(&b, "profile=openxenium-legacy", incoming);
+    wait_migration(b.qts);
+    g_assert_cmphex(qtest_inb(b.qts, PORT_EE), ==, 0x55);      /* the latched nibble F came along */
+    g_assert_cmphex(qtest_inb(b.qts, PORT_EF) & 0x8F, ==, 0x85);
+    g_assert_cmphex(qtest_readb(b.qts, WINDOW + 0), ==, 0x01);   /* still in autoselect */
+    g_assert_cmphex(qtest_readb(b.qts, WINDOW + 2), ==, 0xC4);
+    qtest_writeb(b.qts, WINDOW, 0xF0);
+    select_bank(&b, 9);
+    g_assert_cmphex(qtest_readb(b.qts, WINDOW + p), ==, val);    /* the programmed byte came along */
+    g_assert_cmphex(qtest_readb(b.qts, WINDOW + p + 1), ==, b.flash[p + 1]);
+    rig_stop(&b);
+
+    expect_refused_full(FLASH_SIZE, 0, "profile=genuine-ice", uri,
+                        "the snapshot is of profile openxenium-legacy, this device is genuine-ice");
+    unlink(file);
+    rmdir(dir);
 }
 
 int main(int argc, char **argv)
@@ -739,6 +879,9 @@ int main(int argc, char **argv)
     qtest_add_func("/xenium/protection/unmeasured", test_unmeasured_sectors);
     qtest_add_func("/xenium/protection/erase", test_erase_protection);
     qtest_add_func("/xenium/config/refused", test_refused_configurations);
+    qtest_add_func("/xenium/lifecycle/image-lengths", test_image_lengths);
+    qtest_add_func("/xenium/lifecycle/save-path", test_save_path);
+    qtest_add_func("/xenium/lifecycle/snapshot", test_snapshot);
     qtest_add_data_func("/xenium/autoselect/genuine-ice", "profile=genuine-ice", test_autoselect_all);
     qtest_add_data_func("/xenium/autoselect/openxenium-legacy", "profile=openxenium-legacy", test_autoselect_all);
     qtest_add_data_func("/xenium/autoselect/xemu", NULL, test_autoselect_all);

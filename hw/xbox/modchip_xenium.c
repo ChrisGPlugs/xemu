@@ -216,7 +216,7 @@ typedef struct XeniumCpld {
 /* The NOR flash: its array and its command state, one of each for the whole chip. */
 typedef struct XeniumNor {
     uint8_t *array;         // XENIUM_FLASH_SIZE bytes
-    XeniumMemoryState state;
+    uint32_t state;         // XeniumMemoryState (a fixed-width type, for the vmstate)
     uint8_t cycle;          // which bus cycle of a command sequence comes next (1-6)
     /* Flash-internal sector protection: autoselect reports it (04h = 01) and the chip refuses program and erase in
      * these sectors. It says nothing about the CPLD, which may drop writes on its own (XeniumState.deny). */
@@ -239,6 +239,7 @@ typedef struct XeniumState {
     uint32_t tsop_size;     // its size, a power of two; 0: an erased TSOP
 
     XeniumProfile profile;
+    uint32_t saved_profile; // the profile as written in a snapshot (checked on load)
     /* Spec 2.3, OpenXenium-style boards: the first EE/EF access after a flash access whose address ends in 0-D is
      * rejected (reads FF, writes do nothing); after E-F, or after an EE/EF access, it works. MODEL of the measured
      * transactions; the public VHDL explains it (the port decode compares the previous cycle's latched bits 3:1). */
@@ -833,17 +834,32 @@ static void xenium_realize(DeviceState *dev, Error **errp)
         return;
     }
 
-    s->nor.array = g_malloc0(XENIUM_FLASH_SIZE);
     s->tsop = g_malloc0(TSOP_MAX_SIZE);
     s->refused_at = 0xFFFFFFFF;
     s->misdirect_told = 0xFFFFFFFF;
     s->denied_at = 0xFFFFFFFF;
 
-    //Read Xenium Flash Dump (2MB file)
-    int fd = qemu_open(s->rom_file, O_RDONLY | O_BINARY, NULL);
-    assert(fd >= 0);
-    read(fd, s->nor.array, XENIUM_FLASH_SIZE);
-    close(fd);
+    /* The flash image: exactly 2 MiB. It is read once into the device's own array; the file is never written back
+     * (a run changes only its copy; save-path writes that copy elsewhere, for tests). */
+    if (!s->rom_file || !*s->rom_file) {
+        error_setg(errp, "modchip-xenium: rom-path (a 2 MiB flash image) is required");
+        return;
+    }
+    gchar *image = NULL;
+    gsize image_size = 0;
+    GError *gerr = NULL;
+    if (!g_file_get_contents(s->rom_file, &image, &image_size, &gerr)) {
+        error_setg(errp, "modchip-xenium: cannot read rom-path %s: %s", s->rom_file, gerr->message);
+        g_error_free(gerr);
+        return;
+    }
+    if (image_size != XENIUM_FLASH_SIZE) {
+        error_setg(errp, "modchip-xenium: rom-path %s is %" G_GSIZE_FORMAT " bytes; a Xenium flash image is %d",
+                   s->rom_file, image_size, XENIUM_FLASH_SIZE);
+        g_free(image);
+        return;
+    }
+    s->nor.array = (uint8_t *)image;
     if (s->save_file && *s->save_file) {
         s->save_timer = timer_new_ms(QEMU_CLOCK_REALTIME, xenium_save, s);
         xenium_save(s);
@@ -859,21 +875,38 @@ static void xenium_realize(DeviceState *dev, Error **errp)
         assert(filename);
 
         /* Read in MCPX ROM over last 512 bytes of BIOS data */
-        int fd = qemu_open(filename, O_RDONLY | O_BINARY, NULL);
-        assert(fd >= 0);
-        read(fd, s->mcpx, MCPX_SIZE);
-        close(fd);
+        gchar *mcpx = NULL;
+        gsize mcpx_size = 0;
+        if (!g_file_get_contents(filename, &mcpx, &mcpx_size, &gerr) || mcpx_size < MCPX_SIZE) {
+            error_setg(errp, "modchip-xenium: cannot read the %d-byte MCPX boot ROM %s", MCPX_SIZE, filename);
+            g_clear_error(&gerr);
+            g_free(mcpx);
+            g_free(filename);
+            return;
+        }
+        memcpy(s->mcpx, mcpx, MCPX_SIZE);
+        g_free(mcpx);
         g_free(filename);
     }
 
     // The TSOP's image: 256 KiB, 512 KiB or 1 MiB, mirrored over the window as a smaller chip is.
     s->tsop_size = 0;
     if (s->tsop_file && *s->tsop_file) {
-        int tfd = qemu_open(s->tsop_file, O_RDONLY | O_BINARY, NULL);
-        assert(tfd >= 0);
-        ssize_t got = read(tfd, s->tsop, TSOP_MAX_SIZE);
-        close(tfd);
-        assert(got == 256 * 1024 || got == 512 * 1024 || got == TSOP_MAX_SIZE);
+        gchar *tsop = NULL;
+        gsize got = 0;
+        if (!g_file_get_contents(s->tsop_file, &tsop, &got, &gerr)) {
+            error_setg(errp, "modchip-xenium: cannot read tsop-path %s: %s", s->tsop_file, gerr->message);
+            g_error_free(gerr);
+            return;
+        }
+        if (got != 256 * 1024 && got != 512 * 1024 && got != TSOP_MAX_SIZE) {
+            error_setg(errp, "modchip-xenium: tsop-path %s is %" G_GSIZE_FORMAT " bytes; a TSOP image is 256 KiB, "
+                       "512 KiB or 1 MiB", s->tsop_file, got);
+            g_free(tsop);
+            return;
+        }
+        memcpy(s->tsop, tsop, got);
+        g_free(tsop);
         s->tsop_size = (uint32_t)got;
     }
     printf("%s: TSOP %s, %u bytes\n", __func__, s->tsop_size ? s->tsop_file : "none (erased)", s->tsop_size);
@@ -945,11 +978,55 @@ static const Property xenium_properties[] = {
     DEFINE_PROP_UINT32("boot-bank", XeniumState, boot_bank, 0xFFFFFFFF),
 };
 
+/* A snapshot keeps the CPLD's registers and latches, the flash's mode and command cycle, and the whole array. The
+ * profile is saved to be checked, not restored: the device that loads it must have been started with the same one.
+ * Version 1 saved nothing; such snapshots are refused rather than resumed with a fresh device. */
+static int xenium_pre_save(void *opaque)
+{
+    XeniumState *s = opaque;
+    s->saved_profile = s->profile;
+    return 0;
+}
+
+static int xenium_post_load(void *opaque, int version_id)
+{
+    XeniumState *s = opaque;
+    if (s->saved_profile != s->profile) {
+        error_report("modchip-xenium: the snapshot is of profile %s, this device is %s",
+                     s->saved_profile < ARRAY_SIZE(xenium_profile_name) ? xenium_profile_name[s->saved_profile] : "?",
+                     xenium_profile_name[s->profile]);
+        return -EINVAL;
+    }
+    if (s->nor.state > XENIUM_MEMORY_STATE_WRITE || s->nor.cycle < 1 || s->nor.cycle > 6 || s->cpld.bank > 15 ||
+        s->cpld.window < 1 || s->cpld.window > 10 || s->cpld.prior_nibble > 15) {
+        error_report("modchip-xenium: the snapshot's state is not one the device can be in");
+        return -EINVAL;
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_xenium = {
     .name = "modchip-xenium",
-    .version_id = 1,
-    .minimum_version_id = 1,
-    .fields = (VMStateField[]) {
+    .version_id = 2,
+    .minimum_version_id = 2,
+    .pre_save = xenium_pre_save,
+    .post_load = xenium_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(saved_profile, XeniumState),
+        VMSTATE_UINT8(cpld.led, XeniumState),
+        VMSTATE_UINT8(cpld.bank, XeniumState),
+        VMSTATE_UINT8(cpld.window, XeniumState),
+        VMSTATE_BOOL(cpld.sck, XeniumState),
+        VMSTATE_BOOL(cpld.cs, XeniumState),
+        VMSTATE_BOOL(cpld.mosi, XeniumState),
+        VMSTATE_BOOL(cpld.miso_1, XeniumState),
+        VMSTATE_BOOL(cpld.miso_4, XeniumState),
+        VMSTATE_BOOL(cpld.recovery, XeniumState),
+        VMSTATE_BOOL(cpld.tsop_boot, XeniumState),
+        VMSTATE_UINT8(cpld.prior_nibble, XeniumState),
+        VMSTATE_UINT32(nor.state, XeniumState),
+        VMSTATE_UINT8(nor.cycle, XeniumState),
+        VMSTATE_BUFFER_POINTER_UNSAFE(nor.array, XeniumState, 0, XENIUM_FLASH_SIZE),
         VMSTATE_END_OF_LIST()
     }
 };
