@@ -40,6 +40,7 @@
 #include "hw/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "system/system.h"
+#include "system/runstate.h"
 #include "hw/hw.h"
 #include "hw/loader.h"
 #include "hw/char/serial.h"
@@ -292,6 +293,12 @@ typedef struct XeniumState {
     uint32_t misdirect_to;      // land at the same offset from "misdirect-to" instead (tests a write that goes astray)
     uint32_t boot_bank;     // property "boot-bank": the bank at power-on instead of the bootloader's (0: the TSOP boots, for a
                             // BIOS in tsop-path, as a console whose Xenium boots its own flash); 0xFFFFFFFF: as the CPLD does
+    uint32_t cut_after_writes;  // property "cut-after-writes": the power goes at this flash write cycle of the guest (counted from
+                                // 1, every cycle: unlock, command, data); the flash is saved to save-path at once and the
+                                // machine shuts down (tests of a power cut mid-write; cold-start again from the saved flash). 0 off
+    bool cut_tear;          // property "cut-tear": the cut cycle lands half done (a program: only its low four bits; a sector
+                            // erase: the sector's first half) instead of being lost
+    bool report_writes;     // property "report-writes": each save-path save prints the guest's write cycles so far
 
     /* the write-back of a changed flash to rom_file */
     QEMUTimer *flush_timer;
@@ -300,6 +307,9 @@ typedef struct XeniumState {
 
     /* test helpers' bookkeeping */
     QEMUTimer *save_timer;
+    uint32_t write_cycles;  // the guest's flash write cycles since power-on (cut-after-writes, report-writes)
+    bool powered_off;       // cut-after-writes struck: nothing reaches the flash any more
+    bool tearing;           // the cycle being applied is the torn one (cut-tear)
     uint32_t refused_at;    // the last sector a protected program was refused in (one message per sector)
     uint32_t misdirect_told;    // the misdirected sector already reported
 } XeniumState;
@@ -562,6 +572,9 @@ static void xenium_save(void *opaque)
     if (f != NULL) {
         fclose(f);
     }
+    if (s->report_writes) {
+        printf("xenium_flash: %u write cycles\n", s->write_cycles);
+    }
     fflush(stdout);
 }
 
@@ -622,8 +635,41 @@ static void xenium_command_rejected(XeniumNor *nor, hwaddr offset, uint64_t valu
     nor->cycle = 1;
 }
 
-static void flash_write(void *opaque, hwaddr offset, uint64_t value,
-        unsigned int size)
+static void flash_write_cycle(void *opaque, hwaddr offset, uint64_t value, unsigned int size);
+
+/* cut-after-writes: counts the guest's write cycles and, at the chosen one, cuts the power: that cycle lost (or, with
+ * cut-tear, half applied), the flash saved as it is, the machine shut down. Nothing after it reaches the flash. */
+static void flash_write(void *opaque, hwaddr offset, uint64_t value, unsigned int size)
+{
+    XeniumState *s = opaque;
+    if (s->powered_off) {
+        return;
+    }
+    s->write_cycles++;
+    if (s->cut_after_writes == 0 || s->write_cycles != s->cut_after_writes) {
+        flash_write_cycle(opaque, offset, value, size);
+        return;
+    }
+    if (s->cut_tear) {
+        s->tearing = true;
+        flash_write_cycle(opaque, offset, value, size);
+        s->tearing = false;
+    }
+    s->powered_off = true;
+    /* The flash comes back from a power cut reading its array: no command half entered, no status mode. */
+    xenium_nor_set_state(&s->nor, XENIUM_MEMORY_STATE_NORMAL);
+    s->nor.cycle = 1;
+    printf("xenium_flash: power cut at write cycle %u (%06" HWADDR_PRIx " = %02" PRIx64 ", %s)\n", s->write_cycles, offset,
+           value, s->cut_tear ? "torn" : "lost");
+    if (s->save_file && *s->save_file) {
+        timer_del(s->save_timer);
+        xenium_save(s);
+    }
+    fflush(stdout);
+    qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
+}
+
+static void flash_write_cycle(void *opaque, hwaddr offset, uint64_t value, unsigned int size)
 {
     XeniumState *s = opaque;
     XeniumNor *nor = &s->nor;
@@ -664,7 +710,8 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
             }
         } else {
             for (unsigned i = 0; i < size; i++) {
-                nor->array[addr + i] &= (uint8_t)(value >> (8 * i));
+                uint8_t byte = (uint8_t)(value >> (8 * i));
+                nor->array[addr + i] &= s->tearing ? (uint8_t)(byte | 0xF0) : byte;  // torn: the low bits only
             }
             xenium_flash_changed(s);
         }
@@ -749,7 +796,7 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
                 printf("xenium_flash: sector erase %06x refused (%s)\n", start, xenium_protect_reason(s));
                 fflush(stdout);
             } else {
-                memset(nor->array + start, 0xFF, length);
+                memset(nor->array + start, 0xFF, s->tearing ? length / 2 : length);  // torn: the first half only
                 xenium_flash_changed(s);
             }
             trace_xenium_flash_erase(start, length);
@@ -1111,6 +1158,9 @@ static const Property xenium_properties[] = {
     DEFINE_PROP_UINT32("misdirect-to", XeniumState, misdirect_to, 0),
     DEFINE_PROP_STRING("save-path", XeniumState, save_file),
     DEFINE_PROP_UINT32("boot-bank", XeniumState, boot_bank, 0xFFFFFFFF),
+    DEFINE_PROP_UINT32("cut-after-writes", XeniumState, cut_after_writes, 0),
+    DEFINE_PROP_BOOL("cut-tear", XeniumState, cut_tear, false),
+    DEFINE_PROP_BOOL("report-writes", XeniumState, report_writes, false),
 };
 
 /* A snapshot keeps the CPLD's registers and latches, the flash's mode and command cycle, and the whole array. The

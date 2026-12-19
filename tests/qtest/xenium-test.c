@@ -833,6 +833,69 @@ static void test_save_path(void)
     rmdir(dir);
 }
 
+/* cut-after-writes: the power goes at the Nth guest write cycle; that cycle is lost, or with cut-tear half applied (a
+ * program: its low four bits; a sector erase: the sector's first half); nothing after it reaches the flash; the flash
+ * is saved at once and the machine shuts down (here -no-shutdown keeps it, stopped, for the checks). */
+typedef struct CutCase {
+    bool erase;
+    bool tear;
+} CutCase;
+
+static const CutCase cut_program_lost = { false, false };
+static const CutCase cut_program_torn = { false, true };
+static const CutCase cut_erase_lost = { true, false };
+static const CutCase cut_erase_torn = { true, true };
+
+static void test_power_cut(const void *data)
+{
+    const CutCase *c = data;
+    Rig r;
+    GError *err = NULL;
+    g_autofree char *dir = g_dir_make_tmp("xenium-cut-XXXXXX", &err);
+    g_assert_no_error(err);
+    g_autofree char *saved = g_build_filename(dir, "saved.bin", NULL);
+    /* A program is 4 cycles (AA 55 A0 data), a sector erase 6 (AA 55 80 AA 55 30): the cut takes the last. */
+    g_autofree char *props = g_strdup_printf("profile=genuine-ice,save-path=%s,cut-after-writes=%d%s,report-writes=on", saved,
+                                             c->erase ? 6 : 4, c->tear ? ",cut-tear=on" : "");
+    rig_start_full(&r, props, "-no-shutdown");
+    const uint32_t p = 0x0A1234, sector = 0x0A0000, length = 0x10000;
+    uint8_t val = 0x0F;
+    select_bank(&r, 9);
+    if (c->erase) {
+        unlock(&r, 0x80);
+        qtest_writeb(r.qts, WINDOW + 0xAAAA, 0xAA);
+        qtest_writeb(r.qts, WINDOW + 0x5555, 0x55);
+        qtest_writeb(r.qts, WINDOW + sector, 0x30);
+    } else {
+        unlock(&r, 0xA0);
+        qtest_writeb(r.qts, WINDOW + p, val);
+    }
+    qtest_qmp_eventwait(r.qts, "SHUTDOWN");
+    /* After the cut, nothing reaches the flash: a program elsewhere is dropped. */
+    unlock(&r, 0xA0);
+    qtest_writeb(r.qts, WINDOW + 0x020000, 0x00);
+    uint8_t *want = g_memdup2(r.flash, FLASH_SIZE);
+    if (c->erase && c->tear) {
+        memset(want + sector, 0xFF, length / 2);
+    } else if (!c->erase && c->tear) {
+        want[p] &= (uint8_t)(val | 0xF0);
+    }
+    gchar *got = NULL;
+    gsize len = 0;
+    g_assert_true(g_file_get_contents(saved, &got, &len, NULL));     /* saved at the cut, not half a second later */
+    g_assert_cmpmem(got, len, want, FLASH_SIZE);
+    g_autofree uint8_t *live = g_malloc(length);
+    array_mode(&r);
+    qtest_memread(r.qts, WINDOW + sector, live, length);
+    g_assert(memcmp(live, want + sector, length) == 0);
+    g_assert_cmphex(qtest_readb(r.qts, WINDOW + 0x020000), ==, r.flash[0x020000]);
+    g_free(got);
+    g_free(want);
+    rig_stop(&r);
+    unlink(saved);
+    rmdir(dir);
+}
+
 /* The guest's own reset, through the reset control register: an LPC reset, which leaves the CPLD powered. */
 static void warm_reset(Rig *r)
 {
@@ -978,6 +1041,10 @@ int main(int argc, char **argv)
     qtest_add_func("/xenium/config/refused", test_refused_configurations);
     qtest_add_func("/xenium/lifecycle/image-lengths", test_image_lengths);
     qtest_add_func("/xenium/lifecycle/save-path", test_save_path);
+    qtest_add_data_func("/xenium/lifecycle/power-cut/program-lost", &cut_program_lost, test_power_cut);
+    qtest_add_data_func("/xenium/lifecycle/power-cut/program-torn", &cut_program_torn, test_power_cut);
+    qtest_add_data_func("/xenium/lifecycle/power-cut/erase-lost", &cut_erase_lost, test_power_cut);
+    qtest_add_data_func("/xenium/lifecycle/power-cut/erase-torn", &cut_erase_torn, test_power_cut);
     qtest_add_func("/xenium/lifecycle/snapshot", test_snapshot);
     qtest_add_func("/xenium/lifecycle/reset", test_reset_lifecycle);
     qtest_add_data_func("/xenium/autoselect/genuine-ice", "profile=genuine-ice", test_autoselect_all);
