@@ -473,6 +473,192 @@ static void test_unprimed_out_and_guarded_select(const void *data)
     rig_stop(&r);
 }
 
+/* ---- Mode commands: autoselect on every pair and bank, CFI fixtures, invalid sequences (spec 2.5, 2.6) ---- */
+
+/* Spec 2.6's four unlock pairs: first/third cycle offset, second cycle offset (window offsets). */
+static const uint32_t unlock_pair[4][2] = {
+    { 0x00AAAA, 0x005555 }, { 0x000AAA, 0x000555 }, { 0x0CAAAA, 0x0C5555 }, { 0x0C0AAA, 0x0C0555 },
+};
+
+/* Gate 3: 4 pairs x 10 banks = 40 sessions. Each: the ID pair 01 C4 twice at the start of each window quarter, F0 at
+ * offset 0, then the whole window byte for byte as before (mode commands change no array byte) and the bank unchanged. */
+static void test_autoselect_all(const void *data)
+{
+    const char *props = data;
+    Rig r;
+    rig_start(&r, props);
+    g_autofree uint8_t *got = g_malloc(WINDOW_SIZE);
+    unsigned sessions = 0, pairs = 0;
+    for (uint8_t b = 1; b <= 10; b++) {
+        for (unsigned k = 0; k < 4; k++) {
+            select_bank(&r, b);
+            qtest_writeb(r.qts, WINDOW + unlock_pair[k][0], 0xAA);
+            qtest_writeb(r.qts, WINDOW + unlock_pair[k][1], 0x55);
+            qtest_writeb(r.qts, WINDOW + unlock_pair[k][0], 0x90);
+            for (unsigned rep = 0; rep < 2; rep++) {
+                for (uint32_t q = 0; q < 4; q++) {
+                    uint8_t man = qtest_readb(r.qts, WINDOW + q * 0x40000);
+                    uint8_t dev = qtest_readb(r.qts, WINDOW + q * 0x40000 + 2);
+                    if (man != 0x01 || dev != 0xC4) {
+                        g_test_message("bank %u pair %u quarter %u: ID %02x %02x", b, k, q, man, dev);
+                        g_assert_not_reached();
+                    }
+                    pairs++;
+                }
+            }
+            qtest_writeb(r.qts, WINDOW, 0xF0);
+            qtest_memread(r.qts, WINDOW, got, WINDOW_SIZE);
+            for (uint32_t u = 0; u < WINDOW_SIZE; u++) {
+                if (got[u] != r.flash[spec_physical(b, u)]) {
+                    g_test_message("bank %u pair %u: after F0, offset 0x%06x reads %02x, not %02x", b, k, u, got[u],
+                                   r.flash[spec_physical(b, u)]);
+                    g_assert_not_reached();
+                }
+            }
+            g_assert_cmphex(triplet(&r, PORT_EF, 0x8F), ==, 0x80 | b);
+            sessions++;
+        }
+    }
+    g_assert_cmpuint(sessions, ==, 40);
+    g_assert_cmpuint(pairs, ==, 320);
+    /* Independent audit: the image itself, read back through bank 9 and bank 2/1/10, is the fixture. */
+    select_bank(&r, 9);
+    qtest_memread(r.qts, WINDOW, got, WINDOW_SIZE);
+    g_assert_cmpmem(got, WINDOW_SIZE, r.flash, WINDOW_SIZE);
+    rig_stop(&r);
+}
+
+/* Spec 2.5's observed CFI fields 10h-4Fh, as printed there (16 fields per row). */
+static const char *const cfi_amd_rows[4] = {
+    "51525902004000000000002736000007", "000a0001000400150200000004000040",
+    "0001002000000080001e000001000000", "50524931330802010104000000000000",
+};
+static const char *const cfi_spansion_rows[4] = {
+    "51525902004000000000002736000003", "00090005000400150200000004000040",
+    "0001002000000080001e000001000000", "50524931330c02010104000000000003",
+};
+
+typedef struct CfiCase {
+    const char *props;
+    const char *const *rows;
+    uint32_t entry;     /* the window offset 98 is written to */
+    uint8_t bank;
+} CfiCase;
+
+static const CfiCase cfi_genuine = { "profile=genuine-ice", cfi_amd_rows, 0x0000AA, 1 };
+static const CfiCase cfi_genuine_alias = { "profile=genuine-ice", cfi_amd_rows, 0x0C00AA, 10 };
+static const CfiCase cfi_legacy = { "profile=openxenium-legacy", cfi_spansion_rows, 0x0000AA, 1 };
+/* The default profile keeps its original table: its fields 10h-4Fh are the Spansion values. */
+static const CfiCase cfi_xemu = { NULL, cfi_spansion_rows, 0x0000AA, 1 };
+
+/* Gate 3, CFI: enter with 98, fields 10h-4Fh at byte address 2i equal the observed fixture, F0 back to array data. */
+static void test_cfi_fixture(const void *data)
+{
+    const CfiCase *c = data;
+    Rig r;
+    rig_start(&r, c->props);
+    select_bank(&r, c->bank);
+    qtest_writeb(r.qts, WINDOW + c->entry, 0x98);
+    for (unsigned row = 0; row < 4; row++) {
+        for (unsigned i = 0; i < 16; i++) {
+            unsigned field = 0x10 + row * 16 + i;
+            char hex[3] = { c->rows[row][2 * i], c->rows[row][2 * i + 1], 0 };
+            uint8_t want = strtoul(hex, NULL, 16);
+            uint8_t got = qtest_readb(r.qts, WINDOW + 2 * field);
+            if (got != want) {
+                g_test_message("%s: CFI field %02xh reads %02x, the spec's fixture says %02x",
+                               c->props ? c->props : "xemu", field, got, want);
+                g_assert_not_reached();
+            }
+        }
+    }
+    qtest_writeb(r.qts, WINDOW, 0xF0);
+    uint32_t u = 0x2468;
+    g_assert_cmphex(qtest_readb(r.qts, WINDOW + u), ==, r.flash[spec_physical(c->bank, u)]);
+    rig_stop(&r);
+}
+
+/* Unobserved CFI fields read 00 in the measured profiles, not invented vendor bytes (MODEL). */
+static void test_cfi_unobserved_fields(void)
+{
+    Rig r;
+    rig_start(&r, "profile=genuine-ice");
+    select_bank(&r, 1);
+    qtest_writeb(r.qts, WINDOW + 0xAA, 0x98);
+    for (unsigned field = 0; field < 0x80; field++) {
+        if (field < 0x10 || field > 0x4F) {
+            g_assert_cmphex(qtest_readb(r.qts, WINDOW + 2 * field), ==, 0x00);
+        }
+    }
+    qtest_writeb(r.qts, WINDOW, 0xF0);
+    rig_stop(&r);
+}
+
+/* Invalid and interrupted sequences start over and never change the array; F0 works at any address; in CFI mode only
+ * F0 counts; a program or erase is not accepted from autoselect (MODEL: F0 first). */
+static void test_invalid_sequences(void)
+{
+    Rig r;
+    rig_start(&r, "profile=genuine-ice");
+    select_bank(&r, 9);
+    const uint32_t u = 0x3579;
+    uint8_t array0 = r.flash[0], arrayu = r.flash[u];
+
+    /* Wrong second address: the 90 that follows is not a command. */
+    qtest_writeb(r.qts, WINDOW + 0xAAA, 0xAA);
+    qtest_writeb(r.qts, WINDOW + 0x554, 0x55);
+    qtest_writeb(r.qts, WINDOW + 0xAAA, 0x90);
+    g_assert_cmphex(qtest_readb(r.qts, WINDOW), ==, array0);
+
+    /* A valid sequence right after works; F0 at a non-zero address returns to array data. */
+    unlock(&r, 0x90);
+    g_assert_cmphex(qtest_readb(r.qts, WINDOW + 2), ==, 0xC4);
+    qtest_writeb(r.qts, WINDOW + 0x12345, 0xF0);
+    g_assert_cmphex(qtest_readb(r.qts, WINDOW), ==, array0);
+
+    /* F0 in the middle of a sequence aborts it. */
+    qtest_writeb(r.qts, WINDOW + 0xAAA, 0xAA);
+    qtest_writeb(r.qts, WINDOW + 0x555, 0x55);
+    qtest_writeb(r.qts, WINDOW, 0xF0);
+    qtest_writeb(r.qts, WINDOW + 0xAAA, 0x90);
+    g_assert_cmphex(qtest_readb(r.qts, WINDOW), ==, array0);
+
+    /* In CFI mode an autoselect sequence is ignored; F0 leaves. */
+    qtest_writeb(r.qts, WINDOW + 0xAA, 0x98);
+    unlock(&r, 0x90);
+    g_assert_cmphex(qtest_readb(r.qts, WINDOW + 0x20), ==, 'Q');
+    qtest_writeb(r.qts, WINDOW, 0xF0);
+    g_assert_cmphex(qtest_readb(r.qts, WINDOW), ==, array0);
+
+    /* CFI from autoselect, then F0. */
+    unlock(&r, 0x90);
+    qtest_writeb(r.qts, WINDOW + 0xAA, 0x98);
+    g_assert_cmphex(qtest_readb(r.qts, WINDOW + 0x22), ==, 'R');
+    qtest_writeb(r.qts, WINDOW, 0xF0);
+
+    /* No program from autoselect: the data byte changes nothing. */
+    unlock(&r, 0x90);
+    unlock(&r, 0xA0);
+    qtest_writeb(r.qts, WINDOW + u, 0x00);
+    qtest_writeb(r.qts, WINDOW, 0xF0);
+    g_assert_cmphex(qtest_readb(r.qts, WINDOW + u), ==, arrayu);
+
+    /* A wide write is never a command cycle. */
+    qtest_writew(r.qts, WINDOW + 0xAAA, 0x00AA);
+    qtest_writeb(r.qts, WINDOW + 0x555, 0x55);
+    qtest_writeb(r.qts, WINDOW + 0xAAA, 0x90);
+    g_assert_cmphex(qtest_readb(r.qts, WINDOW), ==, array0);
+
+    /* Programming through the short pair works too, and only clears bits. */
+    qtest_writeb(r.qts, WINDOW + 0xAAA, 0xAA);
+    qtest_writeb(r.qts, WINDOW + 0x555, 0x55);
+    qtest_writeb(r.qts, WINDOW + 0xAAA, 0xA0);
+    uint8_t val = (uint8_t)~arrayu;             /* asks for every 0 bit to become 1 and every 1 bit to become 0 */
+    qtest_writeb(r.qts, WINDOW + u, val);
+    g_assert_cmphex(qtest_readb(r.qts, WINDOW + u), ==, arrayu & val);     /* only the clears happen: 00 */
+    rig_stop(&r);
+}
+
 /* ---- Configurations the device must refuse ---- */
 
 /* Start QEMU with these device properties and expect it to fail at once, naming the problem. */
@@ -553,6 +739,15 @@ int main(int argc, char **argv)
     qtest_add_func("/xenium/protection/unmeasured", test_unmeasured_sectors);
     qtest_add_func("/xenium/protection/erase", test_erase_protection);
     qtest_add_func("/xenium/config/refused", test_refused_configurations);
+    qtest_add_data_func("/xenium/autoselect/genuine-ice", "profile=genuine-ice", test_autoselect_all);
+    qtest_add_data_func("/xenium/autoselect/openxenium-legacy", "profile=openxenium-legacy", test_autoselect_all);
+    qtest_add_data_func("/xenium/autoselect/xemu", NULL, test_autoselect_all);
+    qtest_add_data_func("/xenium/cfi/genuine-ice", &cfi_genuine, test_cfi_fixture);
+    qtest_add_data_func("/xenium/cfi/genuine-ice-bank10-alias", &cfi_genuine_alias, test_cfi_fixture);
+    qtest_add_data_func("/xenium/cfi/openxenium-legacy", &cfi_legacy, test_cfi_fixture);
+    qtest_add_data_func("/xenium/cfi/xemu", &cfi_xemu, test_cfi_fixture);
+    qtest_add_func("/xenium/cfi/unobserved-fields", test_cfi_unobserved_fields);
+    qtest_add_func("/xenium/commands/invalid-sequences", test_invalid_sequences);
     qtest_add_data_func("/xenium/stale-nibble/matrix/openxenium-legacy", &nibble_legacy, test_stale_matrix);
     qtest_add_data_func("/xenium/stale-nibble/matrix/genuine-ice", &nibble_genuine, test_stale_matrix);
     qtest_add_data_func("/xenium/stale-nibble/matrix/xemu", &nibble_xemu, test_stale_matrix);
