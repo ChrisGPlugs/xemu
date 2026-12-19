@@ -18,9 +18,21 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+/*
+ * The device has two parts, kept apart as on the board:
+ *  - the CPLD (XeniumCpld): the bank register and the LED/SPI outputs on I/O 0xEE/0xEF, the recovery switch and the
+ *    TSOPBOOT latch. It turns a guest window offset into a physical flash address.
+ *  - the NOR flash (XeniumNor): one 2 MiB array and the chip's command state. Every bank and every alias of the
+ *    window reaches this one array and this one state; nothing is kept per bank.
+ *
+ * Register-level events (EE/EF writes, bank and LED changes, resets, the TSOP latch) are printed on stdout, where
+ * OMOS's xemu tests read them; keep those lines as they are. Per-access detail goes to the xenium_* trace events.
+ */
+
 #include "qemu/osdep.h"
 #include "qemu/option.h"
 #include "qemu/datadir.h"
+#include "qemu/log.h"
 #include "hw/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "system/system.h"
@@ -31,17 +43,11 @@
 #include "qapi/error.h"
 #include "system/reset.h"
 #include "qemu/timer.h"
+#include "trace.h"
 
 #define XENIUM_REGISTER_BASE 0xEE
 #define XENIUM_REGISTER0 0
 #define XENIUM_REGISTER1 1
-
-#define DEBUG
-#ifdef DEBUG
-# define DPRINTF(format, ...) printf(format, ## __VA_ARGS__)
-#else
-# define DPRINTF(format, ...) do { } while (0)
-#endif
 
 #define XENIUM_FLASH_MANUF_ID (0x01)
 #define XENIUM_FLASH_DEV_ID (0xC4)
@@ -49,20 +55,17 @@
 #define XENIUM_MAX_BANK_SIZE (1024 * 1024)
 #define MCPX_SIZE (512)
 
-extern MemoryRegion *rom_memory__; //FIXME
-
-uint8_t xenium_raw[XENIUM_FLASH_SIZE];
-uint8_t mcpx_raw[MCPX_SIZE];
 /* The console's own flash (the TSOP), which bank 0 hands the LPC bus to: property "tsop-path". */
 #define TSOP_MAX_SIZE (1024 * 1024)
-static uint8_t tsop_raw[TSOP_MAX_SIZE];
+
+extern MemoryRegion *rom_memory__; //FIXME
 
 typedef struct XeniumBank {
     unsigned int offset;
     unsigned int size;
 } XeniumBank_t;
 
-static const XeniumBank_t XeniumBank[11] = 
+static const XeniumBank_t XeniumBank[11] =
 {
     {0, 1 * 1024 * 1024},   //TSOP
     {0x180000, 256 * 1024}, //Bootloader
@@ -128,83 +131,119 @@ typedef enum {
     XENIUM_MEMORY_STATE_WRITE,
 } XeniumMemoryState;
 
+static const char *const xenium_mode_name[] = {
+    [XENIUM_MEMORY_STATE_NORMAL] = "array",
+    [XENIUM_MEMORY_STATE_CFI] = "cfi",
+    [XENIUM_MEMORY_STATE_AUTOSELECT] = "autoselect",
+    [XENIUM_MEMORY_STATE_SECTOR_ERASE] = "sector-erase",
+    [XENIUM_MEMORY_STATE_WRITE] = "program",
+};
+
+/* The CPLD: what the guest sets and reads on I/O 0xEE/0xEF, and the latches it keeps. */
+typedef struct XeniumCpld {
+    uint8_t led;            // XXXXXBGR
+    uint8_t bank;           // 0xEF bits 3:0, which picks the flash window (XeniumBank)
+    bool sck;               // 0xEF write bit 6
+    bool cs;                // 0xEF write bit 5
+    bool mosi;              // 0xEF write bit 4
+    bool miso_1;            // header pin 1, 0xEF read bit 4
+    bool miso_4;            // header pin 4, 0xEF read bit 5
+    bool recovery;          // 0xEF read bit 7: 0 is active
+    bool tsop_boot;         // bank 0 was chosen: as OpenXenium's TSOPBOOT latch, the CPLD ignores the LPC bus until power-off
+} XeniumCpld;
+
+/* The NOR flash: its array and its command state, one of each for the whole chip. */
+typedef struct XeniumNor {
+    uint8_t *array;         // XENIUM_FLASH_SIZE bytes
+    XeniumMemoryState state;
+    uint8_t cycle;          // which bus cycle of a command sequence comes next (1-6)
+} XeniumNor;
+
 typedef struct XeniumState {
     ISADevice dev;
-    SysBusDevice dev_sysbus;
     MemoryRegion io;
     MemoryRegion flash_mem;
+    MemoryRegion flash_alias;
+    MemoryRegion mcpx_mem;
+    MemoryRegion mcpx_alias;
 
-    // SPI
-    bool sck;
-    bool cs;
-    bool mosi;
-    bool miso_1;    // pin 1
-    bool miso_4;    // pin 4
+    XeniumCpld cpld;
+    XeniumNor nor;
 
-    unsigned char led;              // XXXXXBGR
-    unsigned short bank_control;    // determines flash address mask
+    uint8_t mcpx[MCPX_SIZE];
+    uint8_t *tsop;          // TSOP_MAX_SIZE bytes, tsop_size of them loaded
+    uint32_t tsop_size;     // its size, a power of two; 0: an erased TSOP
 
-    bool recovery;  // 0 is active
-    bool recovery_switch; // property "recovery": the switch is set, so every reset starts bank 10
-
+    /* properties */
     char *rom_file;
+    bool recovery_switch;   // property "recovery": the switch is set, so every reset starts bank 10
     char *tsop_file;        // property "tsop-path": the TSOP's image (256 KiB to 1 MiB), mirrored; none: an erased TSOP
-    uint32_t tsop_size;     // its size, a power of two
     char *save_file;        // property "save-path": the flash written here, whole, half a second after its last write (for tests)
-    QEMUTimer *save_timer;
     uint32_t fail_sector;   // property "fail-sector": a flash address whose sector will not erase (a worn sector, for tests); 0xFFFFFFFF none
     bool genuine;           // property "genuine": a model of a genuine Xenium's lock: the flash protects 0x1C0000-0x1FFFFF
-    uint32_t refused_at;    // the last sector a protected program was refused in (one message per sector)
     uint32_t misdirect_sector;  // property "misdirect-sector": erases and programs in the sector holding this address
     uint32_t misdirect_to;      // land at the same offset from "misdirect-to" instead (tests a write that goes astray)
-    bool tsop_boot;         // bank 0 was chosen: as OpenXenium's TSOPBOOT latch, the CPLD ignores the LPC bus until power-off
     uint32_t boot_bank;     // property "boot-bank": the bank at power-on instead of the bootloader's (0: the TSOP boots, for a
                             // BIOS in tsop-path, as a console whose Xenium boots its own flash); 0xFFFFFFFF: as the CPLD does
-    XeniumMemoryState flash_state;
-    unsigned char flash_cycle;
+
+    /* test helpers' bookkeeping */
+    QEMUTimer *save_timer;
+    uint32_t refused_at;    // the last sector a protected program was refused in (one message per sector)
+    uint32_t misdirect_told;    // the misdirected sector already reported
 } XeniumState;
 
 #define XENIUM_DEVICE(obj) \
     OBJECT_CHECK(XeniumState, (obj), "modchip-xenium")
+
+/* The physical flash address the CPLD sends a window offset to, in the current bank (mirrored over the window). */
+static uint32_t xenium_physical(XeniumState *s, hwaddr offset)
+{
+    const XeniumBank_t *b = &XeniumBank[s->cpld.bank];
+    return (uint32_t)(offset % b->size) | b->offset;
+}
 
 static void xenium_io_write(void *opaque, hwaddr addr, uint64_t val,
                                unsigned int size)
 {
     XeniumState *s = opaque;
 
-    DPRINTF("%s: Write 0x%llX to IO register 0x%llX\n",
-        __func__, val, XENIUM_REGISTER_BASE + addr);
+    printf("%s: Write 0x%llX to IO register 0x%llX\n",
+        __func__, (unsigned long long)val, (unsigned long long)(XENIUM_REGISTER_BASE + addr));
 
-    if (s->tsop_boot) {
-        DPRINTF("%s: TSOP boot: the Xenium ignores the bus\n", __func__);
+    if (s->cpld.tsop_boot) {
+        printf("%s: TSOP boot: the Xenium ignores the bus\n", __func__);
         return;
     }
 
     switch(addr) {
         case XENIUM_REGISTER0:
-            assert((val >> 3) == 0);    // un-known/used
-            s->led = val;
-            DPRINTF("%s: Set LED color(s) to %d\n", __func__, s->led);
+            if (val >> 3) {
+                qemu_log_mask(LOG_GUEST_ERROR, "modchip-xenium: 0xEE write 0x%02x sets bits above the LED's\n",
+                              (unsigned)val);
+            }
+            s->cpld.led = val;
+            printf("%s: Set LED color(s) to %d\n", __func__, s->cpld.led);
         break;
         case XENIUM_REGISTER1:
-            assert((val & (1 << 7)) == 0);    // un-known/used
-            s->sck = val & (1 << 6);
-            s->cs = val & (1 << 5);
-            s->mosi = val & (1 << 4);
-            s->bank_control = val & 0xF;
-            unsigned int flash_size = XeniumBank[s->bank_control].size;
-            DPRINTF("%s: Set Bank to %d, Offset: %08x, Size: %d bytes\n", __func__, s->bank_control,
-                                                                          XeniumBank[s->bank_control].offset,
-                                                                          flash_size);
-            if (s->bank_control == 0) {
+            if (val & (1 << 7)) {
+                qemu_log_mask(LOG_GUEST_ERROR, "modchip-xenium: 0xEF write 0x%02x sets bit 7, which is no output\n",
+                              (unsigned)val);
+            }
+            s->cpld.sck = val & (1 << 6);
+            s->cpld.cs = val & (1 << 5);
+            s->cpld.mosi = val & (1 << 4);
+            s->cpld.bank = val & 0xF;
+            printf("%s: Set Bank to %d, Offset: %08x, Size: %d bytes\n", __func__, s->cpld.bank,
+                   XeniumBank[s->cpld.bank].offset, XeniumBank[s->cpld.bank].size);
+            if (s->cpld.bank == 0) {
                 /* OpenXenium: bank 0 sets TSOPBOOT at the next LPC cycle; the CPLD then stops decoding the bus
                  * (memory and I/O alike) and releases D0 until it loses power. */
-                s->tsop_boot = true;
-                DPRINTF("%s: TSOP boot: the console's own flash from now on, until power-off\n", __func__);
+                s->cpld.tsop_boot = true;
+                printf("%s: TSOP boot: the console's own flash from now on, until power-off\n", __func__);
             }
 
         break;
-        default: assert(false);
+        default: g_assert_not_reached();
     }
 }
 
@@ -213,7 +252,7 @@ static uint64_t xenium_io_read(void *opaque, hwaddr addr, unsigned int size)
     XeniumState *s = opaque;
     uint32_t val = 0;
 
-    if (s->tsop_boot) {
+    if (s->cpld.tsop_boot) {
         return 0xFF;    // nothing answers: the Xenium ignores the bus
     }
 
@@ -222,17 +261,15 @@ static uint64_t xenium_io_read(void *opaque, hwaddr addr, unsigned int size)
             val = 0x55;     // genuine xenium!
         break;
         case XENIUM_REGISTER1:
-            val = (s->recovery << 7) |
-                (s->miso_1 << 5) |
-                (s->miso_4 << 4) |
-                s->bank_control;
+            val = (s->cpld.recovery << 7) |
+                (s->cpld.miso_1 << 5) |
+                (s->cpld.miso_4 << 4) |
+                s->cpld.bank;
         break;
-        default: assert(false);
+        default: g_assert_not_reached();
     }
 
-    DPRINTF("%s: Read 0x%X from IO register 0x%llX\n",
-        __func__, val, XENIUM_REGISTER_BASE + addr);
-
+    trace_xenium_io_read(XENIUM_REGISTER_BASE + addr, val);
     return val;
 }
 
@@ -265,11 +302,10 @@ static uint32_t xenium_misdirect(XeniumState *s, uint32_t addr)
     if (addr < start || addr - start >= length)
         return addr;
     uint32_t to = s->misdirect_to + (addr - start);
-    static uint32_t told = 0xFFFFFFFF;
-    if (told != start) {
+    if (s->misdirect_told != start) {
         printf("xenium_flash: writes to sector %06x land at %06x (misdirect)\n", start, s->misdirect_to);
         fflush(stdout);
-        told = start;
+        s->misdirect_told = start;
     }
     return to < XENIUM_FLASH_SIZE ? to : addr;
 }
@@ -277,68 +313,58 @@ static uint32_t xenium_misdirect(XeniumState *s, uint32_t addr)
 static uint64_t flash_read(void *opaque, hwaddr offset, unsigned size)
 {
     XeniumState *s = opaque;
-    if (s->tsop_boot) {
+    XeniumNor *nor = &s->nor;
+    uint64_t v = 0;
+
+    if (s->cpld.tsop_boot) {
         /* The TSOP answers: its image mirrored over the window (erased when there is none). */
-        uint64_t v = 0;
         for (unsigned i = 0; i < size; i++) {
-            uint8_t b = s->tsop_size ? tsop_raw[(offset + i) & (s->tsop_size - 1)] : 0xFF;
+            uint8_t b = s->tsop_size ? s->tsop[(offset + i) & (s->tsop_size - 1)] : 0xFF;
             v |= (uint64_t)b << (8 * i);
         }
+        trace_xenium_flash_read(offset, size, "tsop", v);
         return v;
     }
-    if(s->flash_state == XENIUM_MEMORY_STATE_NORMAL) {
-        //Handle mirroring
-        offset %= XeniumBank[s->bank_control].size;
-        //Handle banking
-        offset |= XeniumBank[s->bank_control].offset;
-        if (size == 1) {
-            uint8_t *flash_mem = (uint8_t *)xenium_raw;
-            return flash_mem[offset];
+
+    switch (nor->state) {
+    case XENIUM_MEMORY_STATE_NORMAL: {
+        /* Accesses are aligned (the ops' valid.unaligned is false), so a wide one stays inside the bank. */
+        uint32_t addr = xenium_physical(s, offset);
+        for (unsigned i = 0; i < size; i++) {
+            v |= (uint64_t)nor->array[addr + i] << (8 * i);
         }
-        else if (size == 2) {
-            uint16_t *flash_mem = (uint16_t *)xenium_raw;
-            return flash_mem[offset/2];
-        }
-        else if (size == 4) {
-            uint32_t *flash_mem = (uint32_t *)xenium_raw;
-            return flash_mem[offset/4];
-        }
-        else {
-            DPRINTF("%s Unsupported read len %d\n", __FUNCTION__, size);
-            assert(0);
-        }
+        break;
     }
-
-    DPRINTF("%s offset: %08x size: %d\n", __FUNCTION__, (uint32_t)offset, size);
-
-    if(s->flash_state == XENIUM_MEMORY_STATE_CFI) {
-        return XeniumFlashCFI[(size == 1 ? offset : offset << 1) % sizeof(XeniumFlashCFI)];
-    }
-
-    if(s->flash_state == XENIUM_MEMORY_STATE_AUTOSELECT) {
+    case XENIUM_MEMORY_STATE_CFI:
+        v = XeniumFlashCFI[(size == 1 ? offset : offset << 1) % sizeof(XeniumFlashCFI)];
+        break;
+    case XENIUM_MEMORY_STATE_AUTOSELECT:
         /* Byte mode: the low address bits pick the field; 04h is the protect status of the sector the high bits address. */
-        uint32_t addr = (uint32_t)(offset % XeniumBank[s->bank_control].size) | XeniumBank[s->bank_control].offset;
         switch (offset & 0xFF) {
             case 0:
-                DPRINTF("%s Sending Manufacturer ID %02x\n", __FUNCTION__, XENIUM_FLASH_MANUF_ID);
-                return XENIUM_FLASH_MANUF_ID;
+                v = XENIUM_FLASH_MANUF_ID;
+                break;
             case 2:
-                DPRINTF("%s Sending Device ID %02x\n", __FUNCTION__, XENIUM_FLASH_DEV_ID);
-                return XENIUM_FLASH_DEV_ID;
+                v = XENIUM_FLASH_DEV_ID;
+                break;
             case 4:
-                return xenium_protected(s, addr) ? 1 : 0;
+                v = xenium_protected(s, xenium_physical(s, offset)) ? 1 : 0;
+                break;
         }
-        DPRINTF("%s Invalid Chip ID offset: %08x\n", __FUNCTION__, (uint32_t)offset);
+        break;
+    default:
+        break;
     }
 
-    return 0;
+    trace_xenium_flash_read(offset, size, xenium_mode_name[nor->state], v);
+    return v;
 }
 
 static void xenium_save(void *opaque)
 {
     XeniumState *s = opaque;
     FILE *f = fopen(s->save_file, "wb");
-    if (f == NULL || fwrite(xenium_raw, 1, XENIUM_FLASH_SIZE, f) != XENIUM_FLASH_SIZE) {
+    if (f == NULL || fwrite(s->nor.array, 1, XENIUM_FLASH_SIZE, f) != XENIUM_FLASH_SIZE) {
         printf("xenium_flash: could not save the flash to %s\n", s->save_file);
     }
     if (f != NULL) {
@@ -347,128 +373,108 @@ static void xenium_save(void *opaque)
     fflush(stdout);
 }
 
+static void xenium_nor_set_state(XeniumNor *nor, XeniumMemoryState state)
+{
+    nor->state = state;
+    trace_xenium_flash_mode(xenium_mode_name[state]);
+}
+
 static void flash_write(void *opaque, hwaddr offset, uint64_t value,
         unsigned int size)
 {
     XeniumState *s = opaque;
+    XeniumNor *nor = &s->nor;
     if (s->save_timer) {
         timer_mod(s->save_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 500);
     }
 
-    DPRINTF("%s offset: %08x value: %02x size: %d, cycle: %d\n", __FUNCTION__, (uint32_t)offset, (uint8_t)value, size, s->flash_cycle);
+    trace_xenium_flash_write(offset, size, value, nor->cycle);
 
-    if (s->tsop_boot) {
+    if (s->cpld.tsop_boot) {
         return;     // the TSOP is write-protected here; the Xenium's flash is out of reach
     }
 
     // Reset (not while a program command waits for its data: that byte is data, whatever its value)
-    if(offset == 0x00 && value == 0xF0 && size == 1 && s->flash_state != XENIUM_MEMORY_STATE_WRITE) {
-        DPRINTF("%s Flash Reset (Entering Normal flash state)\n", __FUNCTION__);
-
-        s->flash_state = XENIUM_MEMORY_STATE_NORMAL;
-        s->flash_cycle = 1;
+    if(offset == 0x00 && value == 0xF0 && size == 1 && nor->state != XENIUM_MEMORY_STATE_WRITE) {
+        xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_NORMAL);
+        nor->cycle = 1;
         return;
     }
 
-    if (s->flash_state == XENIUM_MEMORY_STATE_WRITE)
+    if (nor->state == XENIUM_MEMORY_STATE_WRITE)
     {
-        DPRINTF("%s Flash Write offset = %08x, value %02x\n", __FUNCTION__, offset, value);
-
-        //Handle mirroring
-        offset %= XeniumBank[s->bank_control].size;
-        //Handle banking
-        offset |= XeniumBank[s->bank_control].offset;
-        offset = xenium_misdirect(s, (uint32_t)offset);
+        uint32_t addr = xenium_misdirect(s, xenium_physical(s, offset));
         /* Programming only clears bits, as on the chip: erasing is the only way back to 1. */
-        if (xenium_protected(s, (uint32_t)offset)) {
+        if (xenium_protected(s, addr)) {
             uint32_t start, length;
-            xenium_flash_sector((uint32_t)offset, &start, &length);
+            xenium_flash_sector(addr, &start, &length);
             if (s->refused_at != start) {
                 printf("xenium_flash: program in sector %06x refused (genuine: protected)\n", start);
                 fflush(stdout);
                 s->refused_at = start;
             }
-        }
-        else if (size == 1) {
-            uint8_t *flash_mem = (uint8_t *)xenium_raw;
-            flash_mem[offset] &= (uint8_t)value;
-        }
-        else if (size == 2) {
-            uint16_t *flash_mem = (uint16_t *)xenium_raw;
-            flash_mem[offset/2] &= (uint16_t)value;
-        }
-        else if (size == 4) {
-            uint32_t *flash_mem = (uint32_t *)xenium_raw;
-            flash_mem[offset/4] &= (uint32_t)value;
-        }
-        else {
-            DPRINTF("%s Unsupported write len %d\n", __FUNCTION__, size);
-            assert(0);
+        } else {
+            for (unsigned i = 0; i < size; i++) {
+                nor->array[addr + i] &= (uint8_t)(value >> (8 * i));
+            }
         }
 
-        s->flash_state = XENIUM_MEMORY_STATE_NORMAL;
-        s->flash_cycle = 1;
+        xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_NORMAL);
+        nor->cycle = 1;
         return;
     }
 
-    switch (s->flash_cycle)
+    switch (nor->cycle)
     {
         case 1:
             // Enter CFI Mode
             if(offset == 0xAA && value == 0x98 && size == 1) {
-                DPRINTF("%s Entering CFI Mode flash state\n", __FUNCTION__);
-
-                s->flash_state = XENIUM_MEMORY_STATE_CFI;
+                xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_CFI);
             }
             else if(offset == 0xAAAA && value == 0xAA && size == 1) {
-                s->flash_cycle++;
+                nor->cycle++;
             }
             else {
-                DPRINTF("%s Unimplemented Flash command\n", __FUNCTION__);
+                trace_xenium_flash_unknown_command(offset, value, nor->cycle);
             }
             break;
         case 2:
             if(offset == 0x5555 && value == 0x55 && size == 1) {
-                s->flash_cycle++;
+                nor->cycle++;
             }
             else {
-                DPRINTF("%s Unimplemented Flash command\n", __FUNCTION__);
+                trace_xenium_flash_unknown_command(offset, value, nor->cycle);
             }
             break;
         case 3:
             if(offset == 0xAAAA && value == 0x80 && size == 1) {
-                s->flash_cycle++;
+                nor->cycle++;
             }
             else if(offset == 0xAAAA && value == 0x90 && size == 1) {
-                DPRINTF("%s Entering Autoselect Mode flash state\n", __FUNCTION__);
-
-                s->flash_state = XENIUM_MEMORY_STATE_AUTOSELECT;
+                xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_AUTOSELECT);
             }
             else if(offset == 0xAAAA && value == 0xA0 && size == 1) {
-                DPRINTF("%s Entering flash write state\n", __FUNCTION__);
-
-                s->flash_state = XENIUM_MEMORY_STATE_WRITE;
+                xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_WRITE);
             }
             else {
-                DPRINTF("%s Unimplemented Flash command\n", __FUNCTION__);
+                trace_xenium_flash_unknown_command(offset, value, nor->cycle);
             }
             break;
         case 4:
             if(offset == 0xAAAA && value == 0xAA && size == 1) {
-                s->flash_cycle++;
+                nor->cycle++;
             }
             break;
         case 5:
             if(offset == 0x5555 && value == 0x55 && size == 1) {
-                s->flash_cycle++;
+                nor->cycle++;
             }
             break;
         case 6:
             if(value == 0x30 && size == 1) {
                 /* The sector holding the address the bank maps this offset to, erased at once
                  * (status reads then see erased data: DQ7 = 1, done). */
-                uint32_t addr = (uint32_t)(offset % XeniumBank[s->bank_control].size) | XeniumBank[s->bank_control].offset;
-                addr = xenium_misdirect(s, addr);
+                uint32_t addr = xenium_misdirect(s, xenium_physical(s, offset));
                 uint32_t start, length;
                 xenium_flash_sector(addr, &start, &length);
                 if (s->fail_sector >= start && s->fail_sector - start < length) {
@@ -478,18 +484,19 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
                     printf("xenium_flash: sector erase %06x refused (genuine: protected)\n", start);
                     fflush(stdout);
                 } else {
-                    memset(xenium_raw + start, 0xFF, length);
+                    memset(nor->array + start, 0xFF, length);
                 }
-                DPRINTF("%s Sector Erase: flash %06x, %u bytes\n", __FUNCTION__, start, length);
-                s->flash_state = XENIUM_MEMORY_STATE_NORMAL;
+                trace_xenium_flash_erase(start, length);
+                xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_NORMAL);
             }
             else if(offset == 0xAAAA && value == 0x10 && size == 1) {
                 /* A chip erase skips protected sectors, as the chip does. */
-                memset(xenium_raw, 0xFF, s->genuine ? XENIUM_GENUINE_PROTECTED_START : XENIUM_FLASH_SIZE);
-                DPRINTF("%s Chip Erase\n", __FUNCTION__);
-                s->flash_state = XENIUM_MEMORY_STATE_NORMAL;
+                uint32_t length = s->genuine ? XENIUM_GENUINE_PROTECTED_START : XENIUM_FLASH_SIZE;
+                memset(nor->array, 0xFF, length);
+                trace_xenium_flash_chip_erase(length);
+                xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_NORMAL);
             }
-            s->flash_cycle = 1;
+            nor->cycle = 1;
             break;
     }
 }
@@ -508,12 +515,12 @@ static const MemoryRegionOps xenium_flash_ops = {
 static void xenium_reset(void *opaque)
 {
     XeniumState *s = opaque;
-    if (s->recovery_switch && !s->tsop_boot) {  // TSOPBOOT outlives the LPC reset, and the switch then does nothing
-        s->bank_control = 10;
+    if (s->recovery_switch && !s->cpld.tsop_boot) {  // TSOPBOOT outlives the LPC reset, and the switch then does nothing
+        s->cpld.bank = 10;
     }
-    s->flash_state = XENIUM_MEMORY_STATE_NORMAL;
-    s->flash_cycle = 1;
-    DPRINTF("%s: reset, bank %d%s\n", __func__, s->bank_control, s->tsop_boot ? " (TSOP boot)" : "");
+    s->nor.state = XENIUM_MEMORY_STATE_NORMAL;
+    s->nor.cycle = 1;
+    printf("%s: reset, bank %d%s\n", __func__, s->cpld.bank, s->cpld.tsop_boot ? " (TSOP boot)" : "");
 }
 
 static void xenium_realize(DeviceState *dev, Error **errp)
@@ -522,10 +529,15 @@ static void xenium_realize(DeviceState *dev, Error **errp)
     ISADevice *isa = ISA_DEVICE(dev);
     Error *err = NULL;
 
+    s->nor.array = g_malloc0(XENIUM_FLASH_SIZE);
+    s->tsop = g_malloc0(TSOP_MAX_SIZE);
+    s->refused_at = 0xFFFFFFFF;
+    s->misdirect_told = 0xFFFFFFFF;
+
     //Read Xenium Flash Dump (2MB file)
     int fd = qemu_open(s->rom_file, O_RDONLY | O_BINARY, NULL);
     assert(fd >= 0);
-    read(fd, xenium_raw, XENIUM_FLASH_SIZE);
+    read(fd, s->nor.array, XENIUM_FLASH_SIZE);
     close(fd);
     if (s->save_file && *s->save_file) {
         s->save_timer = timer_new_ms(QEMU_CLOCK_REALTIME, xenium_save, s);
@@ -544,7 +556,7 @@ static void xenium_realize(DeviceState *dev, Error **errp)
         /* Read in MCPX ROM over last 512 bytes of BIOS data */
         int fd = qemu_open(filename, O_RDONLY | O_BINARY, NULL);
         assert(fd >= 0);
-        read(fd, mcpx_raw, MCPX_SIZE);
+        read(fd, s->mcpx, MCPX_SIZE);
         close(fd);
         g_free(filename);
     }
@@ -554,29 +566,29 @@ static void xenium_realize(DeviceState *dev, Error **errp)
     if (s->tsop_file && *s->tsop_file) {
         int tfd = qemu_open(s->tsop_file, O_RDONLY | O_BINARY, NULL);
         assert(tfd >= 0);
-        ssize_t got = read(tfd, tsop_raw, TSOP_MAX_SIZE);
+        ssize_t got = read(tfd, s->tsop, TSOP_MAX_SIZE);
         close(tfd);
         assert(got == 256 * 1024 || got == 512 * 1024 || got == TSOP_MAX_SIZE);
         s->tsop_size = (uint32_t)got;
     }
-    DPRINTF("%s: TSOP %s, %u bytes\n", __func__, s->tsop_size ? s->tsop_file : "none (erased)", s->tsop_size);
-    s->tsop_boot = false;
+    printf("%s: TSOP %s, %u bytes\n", __func__, s->tsop_size ? s->tsop_file : "none (erased)", s->tsop_size);
+    s->cpld.tsop_boot = false;
 
     // default state
-    s->bank_control = s->recovery_switch ? 10 : 1; // the recovery switch forces bank 10 at power-on
+    s->cpld.bank = s->recovery_switch ? 10 : 1; // the recovery switch forces bank 10 at power-on
     if (s->boot_bank != 0xFFFFFFFF) {
         if (s->boot_bank > 10) {
             error_setg(errp, "modchip-xenium: boot-bank must be 0-10");
             return;
         }
-        s->bank_control = s->boot_bank;
-        s->tsop_boot = s->boot_bank == 0;
-        DPRINTF("%s: power-on bank %u%s\n", __func__, s->boot_bank, s->tsop_boot ? " (TSOP boot)" : "");
+        s->cpld.bank = s->boot_bank;
+        s->cpld.tsop_boot = s->boot_bank == 0;
+        printf("%s: power-on bank %u%s\n", __func__, s->boot_bank, s->cpld.tsop_boot ? " (TSOP boot)" : "");
     }
-    s->recovery = !s->recovery_switch;           // 0xEF bit 7: 1 inactive
-    s->led = 1;                                  // red
-    s->flash_state = XENIUM_MEMORY_STATE_NORMAL; // Default flash state
-    s->flash_cycle = 1;                          // Flash command cycle tracker
+    s->cpld.recovery = !s->recovery_switch;     // 0xEF bit 7: 1 inactive
+    s->cpld.led = 1;                            // red
+    s->nor.state = XENIUM_MEMORY_STATE_NORMAL;  // Default flash state
+    s->nor.cycle = 1;                           // Flash command cycle tracker
 
     #define ROM_END 0xFFFFFFFF
     #define ROM_START 0xFF000000
@@ -590,22 +602,18 @@ static void xenium_realize(DeviceState *dev, Error **errp)
     memory_region_rom_device_set_romd(&s->flash_mem, false);
 
     //Setup memory aliases over the entire Flash ROM mapped region. (0xFF000000 to 0xFFFFFFFF)
-    MemoryRegion *mr_bios = g_malloc(sizeof(MemoryRegion));
-    assert(mr_bios != NULL);
-    memory_region_init_alias(mr_bios, NULL, "xenium.bios.alias", &s->flash_mem, 0, rom_area);
-    memory_region_add_subregion(rom_memory__, ROM_START, mr_bios);
+    memory_region_init_alias(&s->flash_alias, OBJECT(s), "xenium.bios.alias", &s->flash_mem, 0, rom_area);
+    memory_region_add_subregion(rom_memory__, ROM_START, &s->flash_alias);
 
     if (have_bootrom) {
         //Add MCPX memory and alias it to 0xFFFFFE00 in Xbox memory
         //FIXME, most of page is not mirrored properly and overlaying the ideal 512bytes is really slow
         unsigned int page_size = 4096;
-        MemoryRegion *mr_mcpx = g_malloc(sizeof(MemoryRegion));
-        memory_region_init_ram(mr_mcpx, NULL, "xbox.mcpx", page_size, &err);
-        void *mcpx_data = memory_region_get_ram_ptr(mr_mcpx);
-        memcpy(mcpx_data + page_size - MCPX_SIZE, mcpx_raw, MCPX_SIZE);
-        MemoryRegion *mr_mcpx_alias = g_malloc(sizeof(MemoryRegion));
-        memory_region_init_alias(mr_mcpx_alias, NULL, "xbox.mcpx.alias", mr_mcpx, 0, page_size);
-        memory_region_add_subregion(rom_memory__, -page_size, mr_mcpx_alias);
+        memory_region_init_ram(&s->mcpx_mem, OBJECT(s), "xbox.mcpx", page_size, &err);
+        void *mcpx_data = memory_region_get_ram_ptr(&s->mcpx_mem);
+        memcpy(mcpx_data + page_size - MCPX_SIZE, s->mcpx, MCPX_SIZE);
+        memory_region_init_alias(&s->mcpx_alias, OBJECT(s), "xbox.mcpx.alias", &s->mcpx_mem, 0, page_size);
+        memory_region_add_subregion(rom_memory__, -page_size, &s->mcpx_alias);
     }
 
     //Register Xenium Chip IO
@@ -645,16 +653,10 @@ static void xenium_class_init(ObjectClass *klass, const void *data)
     device_class_set_props(dc, xenium_properties);
 }
 
-static void xenium_initfn(Object *o)
-{
-    XeniumState *self = XENIUM_DEVICE(o);
-}
-
 static const TypeInfo xenium_type_info = {
     .name          = "modchip-xenium",
     .parent        = TYPE_ISA_DEVICE,
     .instance_size = sizeof(XeniumState),
-    .instance_init = xenium_initfn,
     .class_init    = xenium_class_init,
 };
 
