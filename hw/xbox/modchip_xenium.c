@@ -102,6 +102,31 @@ static const uint8_t XeniumFlashCFI[] = {
     /* F0h */ 0x00, 0x00, 0x1E, 0x1E, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 };
 
+/* The observed CFI fields 10h-4Fh (spec 2.5), indexed by field number: the genuine Xenium ICE's AMD AM29LV160MT and the
+ * OpenXenium's Spansion S29AL016J. In byte mode field i is read at byte address 2i (odd addresses give the same field:
+ * MODEL). Fields outside 10h-4Fh were not observed and read 00 (MODEL), never invented vendor bytes. */
+#define XENIUM_CFI_FIELDS 0x80
+static const uint8_t xenium_cfi_amd[XENIUM_CFI_FIELDS] = {
+    [0x10] = 0x51, 0x52, 0x59, 0x02, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x27, 0x36, 0x00, 0x00, 0x07,
+    [0x20] = 0x00, 0x0A, 0x00, 0x01, 0x00, 0x04, 0x00, 0x15, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x40,
+    [0x30] = 0x00, 0x01, 0x00, 0x20, 0x00, 0x00, 0x00, 0x80, 0x00, 0x1E, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    [0x40] = 0x50, 0x52, 0x49, 0x31, 0x33, 0x08, 0x02, 0x01, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+static const uint8_t xenium_cfi_spansion[XENIUM_CFI_FIELDS] = {
+    [0x10] = 0x51, 0x52, 0x59, 0x02, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x27, 0x36, 0x00, 0x00, 0x03,
+    [0x20] = 0x00, 0x09, 0x00, 0x05, 0x00, 0x04, 0x00, 0x15, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x40,
+    [0x30] = 0x00, 0x01, 0x00, 0x20, 0x00, 0x00, 0x00, 0x80, 0x00, 0x1E, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    [0x40] = 0x50, 0x52, 0x49, 0x31, 0x33, 0x0C, 0x02, 0x01, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+};
+
+/* Command cycles: the x8 chip decodes its command addresses on A10..A-1 (data sheet), so only the low 12 bits of the
+ * byte address count; the bank and alias bits above never matter. Spec 2.6 says the low 11 bits: both masks accept
+ * every observed pair (AAAA/5555, AAA/555, CAAAA/C5555, C0AAA/C0555). */
+#define XENIUM_CMD_MASK 0xFFF
+#define XENIUM_UNLOCK1 0xAAA
+#define XENIUM_UNLOCK2 0x555
+#define XENIUM_CFI_ENTRY 0x0AA
+
 /* The erase sectors of the 29LV160 top-boot chip (device 0xC4). Its CFI table above lists the
  * regions bottom-up (16K, 2x8K, 32K, 31x64K) with the top/bottom flag at 4Fh = 3 (top boot),
  * which means the order is reversed: 31 64 KiB sectors from 0, then 32K, 8K, 8K, 16K at the top. */
@@ -444,20 +469,34 @@ static uint64_t flash_read(void *opaque, hwaddr offset, unsigned size)
         break;
     }
     case XENIUM_MEMORY_STATE_CFI:
-        v = XeniumFlashCFI[(size == 1 ? offset : offset << 1) % sizeof(XeniumFlashCFI)];
+        if (s->profile == XENIUM_PROFILE_XEMU) {
+            /* The device's original table and indexing, kept byte for byte for the default profile. */
+            v = XeniumFlashCFI[(size == 1 ? offset : offset << 1) % sizeof(XeniumFlashCFI)];
+            break;
+        }
+        for (unsigned i = 0; i < size; i++) {
+            const uint8_t *cfi = s->profile == XENIUM_PROFILE_GENUINE_ICE ? xenium_cfi_amd : xenium_cfi_spansion;
+            v |= (uint64_t)cfi[((offset + i) & 0xFF) >> 1] << (8 * i);
+        }
         break;
     case XENIUM_MEMORY_STATE_AUTOSELECT:
-        /* Byte mode: the low address bits pick the field; 04h is the protect status of the sector the high bits address. */
-        switch (offset & 0xFF) {
+        /* Byte mode: the low address bits pick the field (00h manufacturer, 02h device, 04h the protection status of
+         * the sector the high bits address, after the bank's translation); other fields read 00 (MODEL). The same in
+         * every quarter of every bank, since only the low bits count. */
+        for (unsigned i = 0; i < size; i++) {
+            uint8_t b = 0;
+            switch ((offset + i) & 0xFF) {
             case 0:
-                v = XENIUM_FLASH_MANUF_ID;
+                b = XENIUM_FLASH_MANUF_ID;
                 break;
             case 2:
-                v = XENIUM_FLASH_DEV_ID;
+                b = XENIUM_FLASH_DEV_ID;
                 break;
             case 4:
-                v = xenium_protected(s, xenium_physical(s, offset)) ? 1 : 0;
+                b = xenium_protected(s, xenium_physical(s, offset + i)) ? 1 : 0;
                 break;
+            }
+            v |= (uint64_t)b << (8 * i);
         }
         break;
     default:
@@ -485,6 +524,14 @@ static void xenium_nor_set_state(XeniumNor *nor, XeniumMemoryState state)
 {
     nor->state = state;
     trace_xenium_flash_mode(xenium_mode_name[state]);
+}
+
+/* A write that does not continue a valid command sequence: the sequence starts over (MODEL: the mode stays as it
+ * was; the data sheet only says wrong sequences return the chip to reading array data). */
+static void xenium_command_rejected(XeniumNor *nor, hwaddr offset, uint64_t value, const char *why)
+{
+    trace_xenium_flash_unknown_command(offset, value, nor->cycle, why);
+    nor->cycle = 1;
 }
 
 static void flash_write(void *opaque, hwaddr offset, uint64_t value,
@@ -515,16 +562,9 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
         return;
     }
 
-    // Reset (not while a program command waits for its data: that byte is data, whatever its value)
-    if(offset == 0x00 && value == 0xF0 && size == 1 && nor->state != XENIUM_MEMORY_STATE_WRITE) {
-        xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_NORMAL);
-        nor->cycle = 1;
-        return;
-    }
-
-    if (nor->state == XENIUM_MEMORY_STATE_WRITE)
-    {
-        uint32_t addr = xenium_misdirect(s, xenium_physical(s, offset));
+    if (nor->state == XENIUM_MEMORY_STATE_WRITE) {
+        /* The byte after a program command is data, whatever its value (0xF0 included). */
+        uint32_t addr = xenium_misdirect(s, target);
         /* Programming only clears bits, as on the chip: erasing is the only way back to 1. */
         if (xenium_protected(s, addr)) {
             uint32_t start, length;
@@ -539,94 +579,106 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
                 nor->array[addr + i] &= (uint8_t)(value >> (8 * i));
             }
         }
-
         xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_NORMAL);
         nor->cycle = 1;
         return;
     }
 
-    switch (nor->cycle)
-    {
-        case 1:
-            // Enter CFI Mode
-            if(offset == 0xAA && value == 0x98 && size == 1) {
-                xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_CFI);
-            }
-            else if(offset == 0xAAAA && value == 0xAA && size == 1) {
-                nor->cycle++;
-            }
-            else {
-                trace_xenium_flash_unknown_command(offset, value, nor->cycle);
-            }
-            break;
-        case 2:
-            if(offset == 0x5555 && value == 0x55 && size == 1) {
-                nor->cycle++;
-            }
-            else {
-                trace_xenium_flash_unknown_command(offset, value, nor->cycle);
-            }
-            break;
-        case 3:
-            if(offset == 0xAAAA && value == 0x80 && size == 1) {
-                nor->cycle++;
-            }
-            else if(offset == 0xAAAA && value == 0x90 && size == 1) {
-                xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_AUTOSELECT);
-            }
-            else if(offset == 0xAAAA && value == 0xA0 && size == 1) {
-                xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_WRITE);
-            }
-            else {
-                trace_xenium_flash_unknown_command(offset, value, nor->cycle);
-            }
-            break;
-        case 4:
-            if(offset == 0xAAAA && value == 0xAA && size == 1) {
-                nor->cycle++;
-            }
-            break;
-        case 5:
-            if(offset == 0x5555 && value == 0x55 && size == 1) {
-                nor->cycle++;
-            }
-            break;
-        case 6:
-            if(value == 0x30 && size == 1) {
-                /* The sector holding the address the bank maps this offset to, erased at once
-                 * (status reads then see erased data: DQ7 = 1, done). */
-                uint32_t addr = xenium_misdirect(s, xenium_physical(s, offset));
-                uint32_t start, length;
-                xenium_flash_sector(addr, &start, &length);
-                if (s->fail_sector >= start && s->fail_sector - start < length) {
-                    printf("xenium_flash: sector erase %06x failed (fail-sector)\n", start);
-                    fflush(stdout);
-                } else if (xenium_protected(s, start)) {
-                    printf("xenium_flash: sector erase %06x refused (%s)\n", start, xenium_protect_reason(s));
-                    fflush(stdout);
-                } else {
-                    memset(nor->array + start, 0xFF, length);
-                }
-                trace_xenium_flash_erase(start, length);
-                xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_NORMAL);
-            }
-            else if(offset == 0xAAAA && value == 0x10 && size == 1) {
-                /* A chip erase skips protected sectors, as the chip does. */
-                uint32_t erased = 0;
-                for (uint32_t a = 0; a < XENIUM_FLASH_SIZE; ) {
-                    uint32_t start, length;
-                    xenium_flash_sector(a, &start, &length);
-                    if (!xenium_protected(s, start)) {
-                        memset(nor->array + start, 0xFF, length);
-                        erased += length;
-                    }
-                    a = start + length;
-                }
-                trace_xenium_flash_chip_erase(erased);
-                xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_NORMAL);
-            }
+    if (size != 1) {
+        xenium_command_rejected(nor, offset, value, "a command cycle wider than a byte");
+        return;
+    }
+    uint8_t v = value;
+    uint32_t a = (uint32_t)offset & XENIUM_CMD_MASK;
+
+    /* Reset, at any address (data sheet): back to array data. Array bytes are never touched by a mode command. */
+    if (v == 0xF0) {
+        xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_NORMAL);
+        nor->cycle = 1;
+        return;
+    }
+    /* CFI query, from array mode or autoselect. */
+    if (v == 0x98 && a == XENIUM_CFI_ENTRY && nor->cycle == 1 && nor->state != XENIUM_MEMORY_STATE_CFI) {
+        xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_CFI);
+        return;
+    }
+    if (nor->state == XENIUM_MEMORY_STATE_CFI) {
+        xenium_command_rejected(nor, offset, value, "in CFI mode only F0 is a command");
+        return;
+    }
+
+    switch (nor->cycle) {
+    case 1:
+    case 4:
+        if (a == XENIUM_UNLOCK1 && v == 0xAA) {
+            nor->cycle++;
+        } else {
+            xenium_command_rejected(nor, offset, value, "not AA at the first unlock address");
+        }
+        break;
+    case 2:
+    case 5:
+        if (a == XENIUM_UNLOCK2 && v == 0x55) {
+            nor->cycle++;
+        } else {
+            xenium_command_rejected(nor, offset, value, "not 55 at the second unlock address");
+        }
+        break;
+    case 3:
+        if (a != XENIUM_UNLOCK1) {
+            xenium_command_rejected(nor, offset, value, "command not at the first unlock address");
+        } else if (v == 0x90) {
+            xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_AUTOSELECT);
             nor->cycle = 1;
+        } else if ((v == 0xA0 || v == 0x80) && nor->state == XENIUM_MEMORY_STATE_AUTOSELECT) {
+            xenium_command_rejected(nor, offset, value, "program/erase from autoselect (MODEL: F0 first)");
+        } else if (v == 0xA0) {
+            xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_WRITE);
+            nor->cycle = 1;
+        } else if (v == 0x80) {
+            nor->cycle = 4;
+        } else {
+            xenium_command_rejected(nor, offset, value, "unknown command");
+        }
+        break;
+    case 6:
+        if (v == 0x30) {
+            /* The sector holding the address the bank maps this offset to, erased at once
+             * (status reads then see erased data: DQ7 = 1, done). */
+            uint32_t addr = xenium_misdirect(s, target);
+            uint32_t start, length;
+            xenium_flash_sector(addr, &start, &length);
+            if (s->fail_sector >= start && s->fail_sector - start < length) {
+                printf("xenium_flash: sector erase %06x failed (fail-sector)\n", start);
+                fflush(stdout);
+            } else if (xenium_protected(s, start)) {
+                printf("xenium_flash: sector erase %06x refused (%s)\n", start, xenium_protect_reason(s));
+                fflush(stdout);
+            } else {
+                memset(nor->array + start, 0xFF, length);
+            }
+            trace_xenium_flash_erase(start, length);
+            xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_NORMAL);
+        } else if (v == 0x10 && a == XENIUM_UNLOCK1) {
+            /* A chip erase skips protected sectors, as the chip does. */
+            uint32_t erased = 0;
+            for (uint32_t x = 0; x < XENIUM_FLASH_SIZE; ) {
+                uint32_t start, length;
+                xenium_flash_sector(x, &start, &length);
+                if (!xenium_protected(s, start)) {
+                    memset(nor->array + start, 0xFF, length);
+                    erased += length;
+                }
+                x = start + length;
+            }
+            trace_xenium_flash_chip_erase(erased);
+            xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_NORMAL);
+        } else {
+            xenium_command_rejected(nor, offset, value, "not an erase command");
             break;
+        }
+        nor->cycle = 1;
+        break;
     }
 }
 
@@ -645,10 +697,11 @@ static MemTxResult flash_read_attrs(void *opaque, hwaddr offset, uint64_t *data,
 static MemTxResult flash_write_attrs(void *opaque, hwaddr offset, uint64_t data, unsigned size, MemTxAttrs attrs)
 {
     XeniumState *s = opaque;
-    flash_write(opaque, offset, data, size);
-    if (!attrs.debug) {
-        xenium_flash_cycle(s, offset, size);
+    if (attrs.debug) {
+        return MEMTX_OK;    /* a debugger cannot write the flash, nor move its command state */
     }
+    flash_write(opaque, offset, data, size);
+    xenium_flash_cycle(s, offset, size);
     return MEMTX_OK;
 }
 
