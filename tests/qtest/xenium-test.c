@@ -172,6 +172,30 @@ static void test_shared_alias(void)
     rig_stop(&r);
 }
 
+/* Spec 2.1: IDs 11-15 are undefined and must not alias silently. The model (from the public OpenXenium VHDL, not
+ * measured): EF reads the value back, the window keeps the last valid bank's map, and the device stays on the bus
+ * (no bank 0 TSOP handoff). A valid select afterwards works as usual. */
+static void test_undefined_banks(void)
+{
+    Rig r;
+    rig_start(&r, NULL);
+    static const uint8_t before[5] = { 4, 6, 9, 10, 2 };
+    for (uint8_t v = 11; v <= 15; v++) {
+        uint8_t prev = before[v - 11];
+        select_bank(&r, prev);
+        qtest_outb(r.qts, PORT_EF, v);
+        g_assert_cmphex(qtest_inb(r.qts, PORT_EF) & 0x8F, ==, 0x80 | v);
+        g_assert_cmphex(qtest_inb(r.qts, PORT_EE), ==, 0x55);       /* still decoding: no TSOP handoff */
+        for (uint32_t q = 0; q < 4; q++) {
+            uint32_t u = q * 0x40000 + 0x1357;
+            g_assert_cmphex(qtest_readb(r.qts, WINDOW + u), ==, r.flash[spec_physical(prev, u)]);
+        }
+    }
+    select_bank(&r, 3);     /* a valid bank after an undefined one */
+    g_assert_cmphex(qtest_readb(r.qts, WINDOW + 0x1357), ==, r.flash[0x1357]);
+    rig_stop(&r);
+}
+
 /* Wide reads put the lowest address in the lowest byte (little-endian LPC byte cycles). */
 static void test_wide_reads(void)
 {
@@ -415,6 +439,7 @@ int main(int argc, char **argv)
     qtest_add_func("/xenium/bank-map", test_bank_map);
     qtest_add_func("/xenium/shared-alias", test_shared_alias);
     qtest_add_func("/xenium/wide-reads", test_wide_reads);
+    qtest_add_func("/xenium/undefined-banks", test_undefined_banks);
     qtest_add_data_func("/xenium/protection/genuine-ice", &case_genuine_ice, test_protection_map);
     qtest_add_data_func("/xenium/protection/openxenium-legacy", &case_legacy, test_protection_map);
     qtest_add_data_func("/xenium/protection/xemu", &case_xemu, test_protection_map);
