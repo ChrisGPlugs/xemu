@@ -98,9 +98,11 @@ static void rig_stop(Rig *r)
     g_free(r->flash);
 }
 
-/* A bank select on a profile without the stale-nibble defect: one OUT, then EF must read it back. */
+/* A bank select for tests that are not about the stale-nibble defect: one EF read primes the port on every profile
+ * (its result is ignored), the OUT follows at once, and EF must read the bank back. */
 static void select_bank(Rig *r, uint8_t bank)
 {
+    qtest_inb(r->qts, PORT_EF);
     qtest_outb(r->qts, PORT_EF, bank);
     g_assert_cmphex(qtest_inb(r->qts, PORT_EF) & 0x8F, ==, 0x80 | bank);
 }
@@ -368,6 +370,109 @@ static void test_erase_protection(void)
     rig_stop(&r);
 }
 
+/* ---- The stale-nibble response (spec 2.3) and the guarded selection (spec 2.4) ---- */
+
+/* Three consecutive reads of a port: the first is ignored, the second and third must agree (masked); returns them. */
+static uint8_t triplet(Rig *r, uint16_t port, uint8_t mask)
+{
+    qtest_inb(r->qts, port);
+    uint8_t second = qtest_inb(r->qts, port) & mask;
+    uint8_t third = qtest_inb(r->qts, port) & mask;
+    g_assert_cmphex(second, ==, third);
+    return second;
+}
+
+/* Spec 2.4's select, steps as written: stable EE and EF, the prescribed flash read at window offset 10002, EF three
+ * times, the OUT at once, then stable EE and EF showing the target. */
+static void guarded_select(Rig *r, uint8_t current, uint8_t target)
+{
+    g_assert_cmphex(triplet(r, PORT_EE, 0xFF), ==, 0x55);
+    g_assert_cmphex(triplet(r, PORT_EF, 0x8F), ==, 0x80 | current);
+    qtest_readb(r->qts, WINDOW + 0x10002);
+    g_assert_cmphex(triplet(r, PORT_EF, 0x8F), ==, 0x80 | current);
+    qtest_outb(r->qts, PORT_EF, target);
+    g_assert_cmphex(triplet(r, PORT_EE, 0xFF), ==, 0x55);
+    g_assert_cmphex(triplet(r, PORT_EF, 0x8F), ==, 0x80 | target);
+}
+
+typedef struct NibbleCase {
+    const char *props;
+    bool stale;
+} NibbleCase;
+
+static const NibbleCase nibble_legacy = { "profile=openxenium-legacy", true };
+static const NibbleCase nibble_genuine = { "profile=genuine-ice", false };
+static const NibbleCase nibble_xemu = { NULL, false };
+
+/* Gate 2, the matrix: for each prior flash address nibble 0-F, the first EE (and, as a separate trial, EF) read, then
+ * a second consecutive read. Legacy: FF/FF after 0-D, good after E-F, good second. Genuine and xemu: always good. */
+static void test_stale_matrix(const void *data)
+{
+    const NibbleCase *c = data;
+    Rig r;
+    rig_start(&r, c->props);
+    for (int port = PORT_EE; port <= PORT_EF; port++) {
+        uint8_t good = port == PORT_EE ? 0x55 : 0x81;      /* power-on bank 1, recovery switch inactive */
+        for (uint32_t n = 0; n < 16; n++) {
+            qtest_readb(r.qts, WINDOW + 0x10000 + n);
+            uint8_t first = qtest_inb(r.qts, port);
+            uint8_t second = qtest_inb(r.qts, port);
+            uint8_t want = c->stale && n < 0xE ? 0xFF : good;
+            if (first != want || second != good) {
+                g_test_message("%s: port %02x after nibble %x: first %02x (want %02x), second %02x (want %02x)",
+                               c->props ? c->props : "xemu", port, n, first, want, second, good);
+                g_assert_not_reached();
+            }
+        }
+    }
+    rig_stop(&r);
+}
+
+/* Gate 2: a flash write leaves its nibble too, and a wide access leaves its last byte's (MODEL). */
+static void test_stale_wide_and_write(void)
+{
+    Rig r;
+    rig_start(&r, "profile=openxenium-legacy");
+    qtest_readl(r.qts, WINDOW + 0x1000C);      /* bytes C-F: ends on F */
+    g_assert_cmphex(qtest_inb(r.qts, PORT_EE), ==, 0x55);
+    qtest_readl(r.qts, WINDOW + 0x10000);      /* bytes 0-3: ends on 3 */
+    g_assert_cmphex(qtest_inb(r.qts, PORT_EE), ==, 0xFF);
+    qtest_readw(r.qts, WINDOW + 0x1000E);      /* bytes E-F */
+    g_assert_cmphex(qtest_inb(r.qts, PORT_EE), ==, 0x55);
+    qtest_writeb(r.qts, WINDOW, 0xF0);         /* a reset command at nibble 0 */
+    g_assert_cmphex(qtest_inb(r.qts, PORT_EE), ==, 0xFF);
+    rig_stop(&r);
+}
+
+/* Gate 2: an unprimed OUT is dropped (the bank does not change), the guarded select works, and the guarded restore
+ * brings back the original bank and the same window contents. */
+static void test_unprimed_out_and_guarded_select(const void *data)
+{
+    const NibbleCase *c = data;
+    Rig r;
+    rig_start(&r, c->props);
+    g_autofree uint8_t *before = g_malloc(0x10000);
+    g_autofree uint8_t *after = g_malloc(0x10000);
+    qtest_memread(r.qts, WINDOW, before, 0x10000);              /* bank 1's fingerprint (its first 64 KiB) */
+
+    qtest_readb(r.qts, WINDOW + 0x10002);                       /* nibble 2 */
+    qtest_outb(r.qts, PORT_EF, 3);
+    if (c->stale) {
+        g_assert_cmphex(triplet(&r, PORT_EF, 0x8F), ==, 0x81);   /* still bank 1 */
+        g_assert_cmphex(qtest_readb(r.qts, WINDOW + 0x1357), ==, r.flash[0x181357]);
+        guarded_select(&r, 1, 3);
+    } else {
+        g_assert_cmphex(triplet(&r, PORT_EF, 0x8F), ==, 0x83);
+    }
+    g_assert_cmphex(qtest_readb(r.qts, WINDOW + 0x1357), ==, r.flash[0x001357]);   /* P0: bank 3 */
+
+    guarded_select(&r, 3, 1);
+    qtest_memread(r.qts, WINDOW, after, 0x10000);
+    g_assert_cmpmem(before, 0x10000, after, 0x10000);
+    g_assert_cmphex(triplet(&r, PORT_EF, 0x8F), ==, 0x81);
+    rig_stop(&r);
+}
+
 /* ---- Configurations the device must refuse ---- */
 
 /* Start QEMU with these device properties and expect it to fail at once, naming the problem. */
@@ -448,5 +553,13 @@ int main(int argc, char **argv)
     qtest_add_func("/xenium/protection/unmeasured", test_unmeasured_sectors);
     qtest_add_func("/xenium/protection/erase", test_erase_protection);
     qtest_add_func("/xenium/config/refused", test_refused_configurations);
+    qtest_add_data_func("/xenium/stale-nibble/matrix/openxenium-legacy", &nibble_legacy, test_stale_matrix);
+    qtest_add_data_func("/xenium/stale-nibble/matrix/genuine-ice", &nibble_genuine, test_stale_matrix);
+    qtest_add_data_func("/xenium/stale-nibble/matrix/xemu", &nibble_xemu, test_stale_matrix);
+    qtest_add_func("/xenium/stale-nibble/wide-and-write", test_stale_wide_and_write);
+    qtest_add_data_func("/xenium/stale-nibble/select/openxenium-legacy", &nibble_legacy,
+                        test_unprimed_out_and_guarded_select);
+    qtest_add_data_func("/xenium/stale-nibble/select/genuine-ice", &nibble_genuine,
+                        test_unprimed_out_and_guarded_select);
     return g_test_run();
 }

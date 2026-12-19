@@ -185,6 +185,7 @@ typedef struct XeniumCpld {
     bool miso_4;            // header pin 4, 0xEF read bit 5
     bool recovery;          // 0xEF read bit 7: 0 is active
     bool tsop_boot;         // bank 0 was chosen: as OpenXenium's TSOPBOOT latch, the CPLD ignores the LPC bus until power-off
+    uint8_t prior_nibble;   // the low address nibble of the last LPC transaction the CPLD saw (flash memory or EE/EF)
 } XeniumCpld;
 
 /* The NOR flash: its array and its command state, one of each for the whole chip. */
@@ -213,6 +214,10 @@ typedef struct XeniumState {
     uint32_t tsop_size;     // its size, a power of two; 0: an erased TSOP
 
     XeniumProfile profile;
+    /* Spec 2.3, OpenXenium-style boards: the first EE/EF access after a flash access whose address ends in 0-D is
+     * rejected (reads FF, writes do nothing); after E-F, or after an EE/EF access, it works. MODEL of the measured
+     * transactions; the public VHDL explains it (the port decode compares the previous cycle's latched bits 3:1). */
+    bool stale_nibble;
     /* CPLD write gating, separate from the flash's protection: write cycles to these physical ranges never reach the
      * flash (no command cycle, no program, no erase). The public OpenXenium CPLD gates nothing, so none by default. */
     struct { uint32_t start, end; } deny[XENIUM_DENY_MAX];   // end inclusive
@@ -251,10 +256,34 @@ static uint32_t xenium_physical(XeniumState *s, hwaddr offset)
     return (uint32_t)(offset % b->size) | b->offset;
 }
 
+/* An EE/EF transaction: whether the CPLD accepts it (spec 2.3), and the nibble it leaves latched, which is the
+ * port's own (E or F) whether or not it was accepted, so a second consecutive access always works. */
+static bool xenium_port_accepted(XeniumState *s, hwaddr addr)
+{
+    bool accepted = !s->stale_nibble || (s->cpld.prior_nibble & 0xE) == 0xE;
+    trace_xenium_port_decode(XENIUM_REGISTER_BASE + addr, s->cpld.prior_nibble, accepted);
+    s->cpld.prior_nibble = (XENIUM_REGISTER_BASE + addr) & 0xF;
+    return accepted;
+}
+
+/* A flash memory transaction the guest made: an access of `size` bytes is that many LPC byte cycles, so the last
+ * one's address is what stays latched (MODEL for wide accesses, which the hardware tests did not cover). */
+static void xenium_flash_cycle(XeniumState *s, hwaddr offset, unsigned size)
+{
+    s->cpld.prior_nibble = (offset + size - 1) & 0xF;
+}
+
 static void xenium_io_write(void *opaque, hwaddr addr, uint64_t val,
                                unsigned int size)
 {
     XeniumState *s = opaque;
+
+    if (!s->cpld.tsop_boot && !xenium_port_accepted(s, addr)) {
+        /* Not a "Write 0x" line: OMOS's tests count those as register writes, and this one changed nothing. */
+        printf("%s: rejected write 0x%llX to IO register 0x%llX (stale nibble)\n", __func__,
+               (unsigned long long)val, (unsigned long long)(XENIUM_REGISTER_BASE + addr));
+        return;
+    }
 
     printf("%s: Write 0x%llX to IO register 0x%llX\n",
         __func__, (unsigned long long)val, (unsigned long long)(XENIUM_REGISTER_BASE + addr));
@@ -315,6 +344,9 @@ static uint64_t xenium_io_read(void *opaque, hwaddr addr, unsigned int size)
 
     if (s->cpld.tsop_boot) {
         return 0xFF;    // nothing answers: the Xenium ignores the bus
+    }
+    if (!xenium_port_accepted(s, addr)) {
+        return 0xFF;    // the CPLD did not decode the cycle: nothing drives the bus
     }
 
     switch(addr) {
@@ -598,9 +630,31 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
     }
 }
 
+/* The guest's flash transactions also move the CPLD's latched nibble; a debugger's reads and writes (attrs.debug,
+ * e.g. gdb) do not, so inspecting memory never changes what the guest sees next. */
+static MemTxResult flash_read_attrs(void *opaque, hwaddr offset, uint64_t *data, unsigned size, MemTxAttrs attrs)
+{
+    XeniumState *s = opaque;
+    *data = flash_read(opaque, offset, size);
+    if (!attrs.debug) {
+        xenium_flash_cycle(s, offset, size);
+    }
+    return MEMTX_OK;
+}
+
+static MemTxResult flash_write_attrs(void *opaque, hwaddr offset, uint64_t data, unsigned size, MemTxAttrs attrs)
+{
+    XeniumState *s = opaque;
+    flash_write(opaque, offset, data, size);
+    if (!attrs.debug) {
+        xenium_flash_cycle(s, offset, size);
+    }
+    return MEMTX_OK;
+}
+
 static const MemoryRegionOps xenium_flash_ops = {
-    .read = flash_read,
-    .write = flash_write,
+    .read_with_attrs = flash_read_attrs,
+    .write_with_attrs = flash_write_attrs,
     .valid.min_access_size = 1,
     .valid.max_access_size = 4,
     .endianness = DEVICE_LITTLE_ENDIAN,
@@ -682,6 +736,7 @@ static bool xenium_configure(XeniumState *s, Error **errp)
     }
 
     memset(s->nor.protect, 0, sizeof(s->nor.protect));
+    s->stale_nibble = false;
     switch (s->profile) {
     case XENIUM_PROFILE_XEMU:
         if (s->genuine) {
@@ -696,7 +751,8 @@ static bool xenium_configure(XeniumState *s, Error **errp)
         s->nor.protect[xenium_sector_index(0x1D0000)] = true;
         break;
     case XENIUM_PROFILE_OPENXENIUM_LEGACY:
-        /* Measured: no upper sector protected. */
+        /* Measured: no upper sector protected; the stale-nibble defect. */
+        s->stale_nibble = true;
         break;
     }
     if (s->unmeasured_protect) {
@@ -783,6 +839,7 @@ static void xenium_realize(DeviceState *dev, Error **errp)
     }
     s->cpld.window = s->cpld.bank ? s->cpld.bank : 1;  // bank 0 boots the TSOP; the lines then never matter
     s->cpld.recovery = !s->recovery_switch;     // 0xEF bit 7: 1 inactive
+    s->cpld.prior_nibble = 0;                   // MODEL: unknown at power-on; the BIOS's own fetches overwrite it
     s->cpld.led = 1;                            // red
     s->nor.state = XENIUM_MEMORY_STATE_NORMAL;  // Default flash state
     s->nor.cycle = 1;                           // Flash command cycle tracker
