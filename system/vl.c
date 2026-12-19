@@ -3174,6 +3174,11 @@ void qemu_init(int argc, char **argv)
             }
         }
 
+        if (modchip_ok && modchip == CONFIG_SYS_MODCHIP_XENIUM &&
+            check_modchip_size("Modchip BIOS", modchip_bios, 2 * 1024 * 1024)) {
+            modchip_ok = false;
+        }
+
         if (modchip_ok && modchip == CONFIG_SYS_MODCHIP_XENIUM) {
             /* Tell the board setup (xbox.c) and NV2A hooks the modchip is
              * active, so the normal BIOS flash init is skipped. */
