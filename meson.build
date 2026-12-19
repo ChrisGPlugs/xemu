@@ -3890,6 +3890,7 @@ if have_system
     'system',
     'ui',
     'hw/remote',
+    'hw/xbox',
     'hw/xbox/nv2a',
     'hw/xbox/mcpx/apu',
     'hw/xbox/mcpx/apu/dsp',
