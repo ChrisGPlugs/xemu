@@ -197,7 +197,9 @@ static const char *const xenium_mode_name[] = {
 /* The CPLD: what the guest sets and reads on I/O 0xEE/0xEF, and the latches it keeps. */
 typedef struct XeniumCpld {
     uint8_t led;            // XXXXXBGR
-    uint8_t bank;           // 0xEF bits 3:0, which picks the flash window (XeniumBank)
+    uint8_t bank;           // 0xEF bits 3:0 as last written (0-15); EF reads this back
+    uint8_t window;         // the bank (1-10) whose map the flash address lines hold. Values 11-15 are undefined: as in
+                            // the public OpenXenium VHDL (empty WHEN OTHERS), the lines keep the last valid bank's map
     bool sck;               // 0xEF write bit 6
     bool cs;                // 0xEF write bit 5
     bool mosi;              // 0xEF write bit 4
@@ -273,7 +275,7 @@ typedef struct XeniumState {
 /* The physical flash address the CPLD sends a window offset to, in the current bank (mirrored over the window). */
 static uint32_t xenium_physical(XeniumState *s, hwaddr offset)
 {
-    const XeniumBank_t *b = &XeniumBank[s->cpld.bank];
+    const XeniumBank_t *b = &XeniumBank[s->cpld.window];
     return (uint32_t)(offset % b->size) | b->offset;
 }
 
@@ -308,6 +310,18 @@ static void xenium_io_write(void *opaque, hwaddr addr, uint64_t val,
             s->cpld.cs = val & (1 << 5);
             s->cpld.mosi = val & (1 << 4);
             s->cpld.bank = val & 0xF;
+            if (s->cpld.bank > 10) {
+                /* Undefined (spec 2.1: unsupported, trace, never alias silently). SOURCE model: the register keeps
+                 * the value, the address lines keep the last valid bank's map. Not measured on a board. */
+                printf("%s: Set Bank to %d: undefined; the window stays on bank %d\n", __func__, s->cpld.bank,
+                       s->cpld.window);
+                qemu_log_mask(LOG_GUEST_ERROR, "modchip-xenium: bank %d is undefined; the window stays on bank %d\n",
+                              s->cpld.bank, s->cpld.window);
+                break;
+            }
+            if (s->cpld.bank != 0) {
+                s->cpld.window = s->cpld.bank;
+            }
             printf("%s: Set Bank to %d, Offset: %08x, Size: %d bytes\n", __func__, s->cpld.bank,
                    XeniumBank[s->cpld.bank].offset, XeniumBank[s->cpld.bank].size);
             if (s->cpld.bank == 0) {
@@ -715,6 +729,7 @@ static void xenium_power_on(XeniumState *s)
         s->cpld.bank = s->boot_bank;
         s->cpld.tsop_boot = s->boot_bank == 0;
     }
+    s->cpld.window = s->cpld.bank ? s->cpld.bank : 1;  // bank 0 boots the TSOP; the lines then never matter
     s->cpld.recovery = !s->recovery_switch;     // 0xEF bit 7: 1 inactive
     s->cpld.led = 1;                            // red
 }
@@ -729,6 +744,7 @@ static void xenium_reset(DeviceState *dev)
         xenium_power_on(s);
     } else if (s->recovery_switch && !s->cpld.tsop_boot) {  // TSOPBOOT outlives the LPC reset, and the switch then does nothing
         s->cpld.bank = 10;
+        s->cpld.window = 10;
     }
     s->nor.state = XENIUM_MEMORY_STATE_NORMAL;
     s->nor.cycle = 1;
