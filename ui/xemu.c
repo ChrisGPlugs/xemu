@@ -123,6 +123,8 @@ static QEMUTimer *vblank_timer;
 static QemuThread vblank_thread;
 static bool qemu_exiting;
 static int exit_status;
+/* display_init ran: false when QEMU was started with another display, e.g. -display none (as qtest does). */
+static bool xemu_display_active;
 
 void tcg_register_init_ctx(void); // tcg.c
 
@@ -1288,6 +1290,7 @@ static void display_init(DisplayState *ds, DisplayOptions *o)
 
     /* Tell main thread to go ahead and create the app and enter the run loop */
     SDL_GL_MakeCurrent(NULL, NULL);
+    xemu_display_active = true;
     qemu_sem_post(&display_init_sem);
 }
 
@@ -1326,6 +1329,10 @@ char **gArgv;
 static void *qemu_main(void *opaque)
 {
     qemu_init(gArgc, gArgv);
+    if (!xemu_display_active) {
+        /* No xemu display (-display none): display_init never posts, so release the main thread here. */
+        qemu_sem_post(&display_init_sem);
+    }
     exit_status = qemu_main_loop();
     qatomic_set(&qemu_exiting, true);
     bql_unlock();
@@ -1470,6 +1477,13 @@ int main(int argc, char **argv)
     qemu_thread_create(&thread, "qemu_main", qemu_main,
                        NULL, QEMU_THREAD_JOINABLE);
     qemu_sem_wait(&display_init_sem);
+
+    if (!xemu_display_active) {
+        /* Headless: there is no window to drive; let the QEMU thread finish and exit with its status. */
+        qemu_sem_post(&display_shutdown_sem);
+        qemu_thread_join(&thread);
+        return exit_status;
+    }
 
     gui_grab = 0;
     if (gui_fullscreen) {
