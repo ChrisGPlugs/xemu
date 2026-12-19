@@ -115,6 +115,14 @@ static void select_bank(Rig *r, uint8_t bank)
     g_assert_cmphex(qtest_inb(r->qts, PORT_EF) & 0x8F, ==, 0x80 | bank);
 }
 
+/* select_bank for a board whose recovery switch is active: EF bit 7 reads 0. */
+static void select_bank_masked(Rig *r, uint8_t bank, uint8_t want_low)
+{
+    qtest_inb(r->qts, PORT_EF);
+    qtest_outb(r->qts, PORT_EF, bank);
+    g_assert_cmphex(qtest_inb(r->qts, PORT_EF) & 0x8F, ==, want_low);
+}
+
 /* The physical address window offset u reaches in bank b, from the spec's table. */
 static uint32_t spec_physical(uint8_t b, uint32_t u)
 {
@@ -801,6 +809,49 @@ static void test_save_path(void)
     rmdir(dir);
 }
 
+static void system_reset(Rig *r)
+{
+    qtest_qmp_assert_success(r->qts, "{ 'execute': 'system_reset' }");
+    qtest_qmp_eventwait(r->qts, "RESET");
+}
+
+/* Power-on and reset (SOURCE: public OpenXenium; provisional, spec 3.1). Power-on bank 1 with the switch inactive
+ * (EF bit 7 set); the LPC reset keeps the bank and puts the flash back in array mode; the recovery switch forces bank
+ * 10 at power-on and at every reset (EF bit 7 clear); boot-bank picks the power-on bank for tests; bank 0 hands the bus
+ * to the TSOP until power-off, through resets. */
+static void test_reset_lifecycle(void)
+{
+    Rig r;
+
+    rig_start(&r, "profile=genuine-ice");
+    g_assert_cmphex(triplet(&r, PORT_EF, 0xFF) & 0x8F, ==, 0x81);
+    select_bank(&r, 3);
+    unlock(&r, 0x90);
+    system_reset(&r);
+    g_assert_cmphex(triplet(&r, PORT_EF, 0x8F), ==, 0x83);                  /* bank kept */
+    g_assert_cmphex(qtest_readb(r.qts, WINDOW + 0x1357), ==, r.flash[0x1357]);   /* array mode, bank 3 */
+    rig_stop(&r);
+
+    rig_start(&r, "profile=genuine-ice,recovery=on");
+    g_assert_cmphex(triplet(&r, PORT_EF, 0x8F), ==, 0x0A);                  /* bank 10, switch active */
+    g_assert_cmphex(qtest_readb(r.qts, WINDOW + 0x1357), ==, r.flash[0x1C1357]);
+    select_bank_masked(&r, 3, 0x03);
+    system_reset(&r);
+    g_assert_cmphex(triplet(&r, PORT_EF, 0x8F), ==, 0x0A);                  /* forced back to 10 */
+    rig_stop(&r);
+
+    rig_start(&r, "profile=genuine-ice,boot-bank=3");
+    g_assert_cmphex(triplet(&r, PORT_EF, 0x8F), ==, 0x83);
+    rig_stop(&r);
+
+    rig_start(&r, "profile=genuine-ice,boot-bank=0");
+    g_assert_cmphex(qtest_inb(r.qts, PORT_EE), ==, 0xFF);                   /* the CPLD is off the bus */
+    g_assert_cmphex(qtest_readb(r.qts, WINDOW + 0x1357), ==, 0xFF);         /* an erased TSOP answers */
+    system_reset(&r);
+    g_assert_cmphex(qtest_inb(r.qts, PORT_EE), ==, 0xFF);                   /* still, until power-off */
+    rig_stop(&r);
+}
+
 static void wait_migration(QTestState *qts)
 {
     for (int i = 0; i < 600; i++) {
@@ -882,6 +933,7 @@ int main(int argc, char **argv)
     qtest_add_func("/xenium/lifecycle/image-lengths", test_image_lengths);
     qtest_add_func("/xenium/lifecycle/save-path", test_save_path);
     qtest_add_func("/xenium/lifecycle/snapshot", test_snapshot);
+    qtest_add_func("/xenium/lifecycle/reset", test_reset_lifecycle);
     qtest_add_data_func("/xenium/autoselect/genuine-ice", "profile=genuine-ice", test_autoselect_all);
     qtest_add_data_func("/xenium/autoselect/openxenium-legacy", "profile=openxenium-legacy", test_autoselect_all);
     qtest_add_data_func("/xenium/autoselect/xemu", NULL, test_autoselect_all);
