@@ -2,6 +2,7 @@
 
 # modchip_xenium.c
 xenium_io_read(uint32_t port, uint32_t val) "port 0x%02"PRIx32" -> 0x%02"PRIx32
+xenium_port_decode(uint32_t port, unsigned int prior_nibble, bool accepted) "port 0x%02"PRIx32" after nibble 0x%x: accepted %d"
 xenium_flash_read(uint32_t offset, unsigned int size, const char *mode, uint64_t val) "offset 0x%06"PRIx32" size %u %s -> 0x%"PRIx64
 xenium_flash_write(uint32_t offset, unsigned int size, uint64_t val, unsigned int cycle) "offset 0x%06"PRIx32" size %u val 0x%"PRIx64" cycle %u"
 xenium_flash_mode(const char *mode) "%s"
