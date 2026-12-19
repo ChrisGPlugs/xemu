@@ -386,6 +386,30 @@ static void test_erase_protection(void)
     rig_stop(&r);
 }
 
+/* fail-sector: the erase leaves the sector, the chip reports the failure (DQ7 0, DQ5 1, DQ6 toggling) and takes no
+ * command but F0, which brings back the unchanged data. */
+static void test_fail_sector(void)
+{
+    Rig r;
+    rig_start(&r, "profile=genuine-ice,fail-sector=0x1E0000");
+    select_bank(&r, 10);
+    unlock(&r, 0x80);
+    qtest_writeb(r.qts, WINDOW + 0xAAAA, 0xAA);
+    qtest_writeb(r.qts, WINDOW + 0x5555, 0x55);
+    qtest_writeb(r.qts, WINDOW + 0x20000, 0x30);     /* 0x1E0000 */
+    uint8_t first = qtest_readb(r.qts, WINDOW + 0x20000), second = qtest_readb(r.qts, WINDOW + 0x20000);
+    g_assert_cmphex(first & 0xA0, ==, 0x20);
+    g_assert_cmphex(second & 0xA0, ==, 0x20);
+    g_assert_cmphex((first ^ second) & 0x40, ==, 0x40);
+    unlock(&r, 0x90);                                /* refused: still the error status */
+    g_assert_cmphex(qtest_readb(r.qts, WINDOW + 0x20000) & 0xA0, ==, 0x20);
+    array_mode(&r);
+    g_autofree uint8_t *got = g_malloc(0x10000);
+    qtest_memread(r.qts, WINDOW + 0x20000, got, 0x10000);
+    g_assert(memcmp(got, r.flash + 0x1E0000, 0x10000) == 0);
+    rig_stop(&r);
+}
+
 /* ---- The stale-nibble response (spec 2.3) and the guarded selection (spec 2.4) ---- */
 
 /* Three consecutive reads of a port: the first is ignored, the second and third must agree (masked); returns them. */
@@ -929,6 +953,7 @@ int main(int argc, char **argv)
     qtest_add_func("/xenium/protection/status-is-not-permission", test_status_is_not_permission);
     qtest_add_func("/xenium/protection/unmeasured", test_unmeasured_sectors);
     qtest_add_func("/xenium/protection/erase", test_erase_protection);
+    qtest_add_func("/xenium/commands/fail-sector", test_fail_sector);
     qtest_add_func("/xenium/config/refused", test_refused_configurations);
     qtest_add_func("/xenium/lifecycle/image-lengths", test_image_lengths);
     qtest_add_func("/xenium/lifecycle/save-path", test_save_path);

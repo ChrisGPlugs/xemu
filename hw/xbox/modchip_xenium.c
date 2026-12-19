@@ -187,6 +187,7 @@ typedef enum {
     XENIUM_MEMORY_STATE_AUTOSELECT,
     XENIUM_MEMORY_STATE_SECTOR_ERASE,
     XENIUM_MEMORY_STATE_WRITE,
+    XENIUM_MEMORY_STATE_ERROR,  // a failed erase (fail-sector): status reads, DQ5 set, until F0
 } XeniumMemoryState;
 
 static const char *const xenium_mode_name[] = {
@@ -195,6 +196,7 @@ static const char *const xenium_mode_name[] = {
     [XENIUM_MEMORY_STATE_AUTOSELECT] = "autoselect",
     [XENIUM_MEMORY_STATE_SECTOR_ERASE] = "sector-erase",
     [XENIUM_MEMORY_STATE_WRITE] = "program",
+    [XENIUM_MEMORY_STATE_ERROR] = "error",
 };
 
 /* The CPLD: what the guest sets and reads on I/O 0xEE/0xEF, and the latches it keeps. */
@@ -218,6 +220,7 @@ typedef struct XeniumNor {
     uint8_t *array;         // XENIUM_FLASH_SIZE bytes
     uint32_t state;         // XeniumMemoryState (a fixed-width type, for the vmstate)
     uint8_t cycle;          // which bus cycle of a command sequence comes next (1-6)
+    uint8_t toggle;         // DQ6 in the error state: flips on every status read (not in the vmstate: a snapshot restarts it)
     /* Flash-internal sector protection: autoselect reports it (04h = 01) and the chip refuses program and erase in
      * these sectors. It says nothing about the CPLD, which may drop writes on its own (XeniumState.deny). */
     bool protect[XENIUM_SECTORS];
@@ -259,7 +262,8 @@ typedef struct XeniumState {
     bool recovery_switch;   // property "recovery": the switch is set, so every reset starts bank 10
     char *tsop_file;        // property "tsop-path": the TSOP's image (256 KiB to 1 MiB), mirrored; none: an erased TSOP
     char *save_file;        // property "save-path": the flash written here, whole, half a second after its last write (for tests)
-    uint32_t fail_sector;   // property "fail-sector": a flash address whose sector will not erase (a worn sector, for tests); 0xFFFFFFFF none
+    uint32_t fail_sector;   // property "fail-sector": a flash address whose sector will not erase (a worn sector, for tests): the
+                            // erase leaves the data and the chip reports the failure (DQ7 0, DQ5 1, DQ6 toggling) until F0; 0xFFFFFFFF none
     bool genuine;           // property "genuine" (deprecated; profile=xemu only): the flash protects all of 0x1C0000-0x1FFFFF
     uint32_t misdirect_sector;  // property "misdirect-sector": erases and programs in the sector holding this address
     uint32_t misdirect_to;      // land at the same offset from "misdirect-to" instead (tests a write that goes astray)
@@ -500,6 +504,13 @@ static uint64_t flash_read(void *opaque, hwaddr offset, unsigned size)
             v |= (uint64_t)b << (8 * i);
         }
         break;
+    case XENIUM_MEMORY_STATE_ERROR:
+        /* The data sheets' failed-erase status: DQ7 the complement of the erased bit 7 (0), DQ6 toggling, DQ5 = 1. */
+        for (unsigned i = 0; i < size; i++) {
+            nor->toggle ^= 0x40;
+            v |= (uint64_t)(0x20 | nor->toggle) << (8 * i);
+        }
+        break;
     default:
         break;
     }
@@ -598,6 +609,10 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
         nor->cycle = 1;
         return;
     }
+    if (nor->state == XENIUM_MEMORY_STATE_ERROR) {
+        xenium_command_rejected(nor, offset, value, "after a failed erase only F0 is a command");
+        return;
+    }
     /* CFI query, from array mode or autoselect. */
     if (v == 0x98 && a == XENIUM_CFI_ENTRY && nor->cycle == 1 && nor->state != XENIUM_MEMORY_STATE_CFI) {
         xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_CFI);
@@ -649,7 +664,8 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
             uint32_t addr = xenium_misdirect(s, target);
             uint32_t start, length;
             xenium_flash_sector(addr, &start, &length);
-            if (s->fail_sector >= start && s->fail_sector - start < length) {
+            bool failed = s->fail_sector >= start && s->fail_sector - start < length;
+            if (failed) {
                 printf("xenium_flash: sector erase %06x failed (fail-sector)\n", start);
                 fflush(stdout);
             } else if (xenium_protected(s, start)) {
@@ -659,7 +675,7 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
                 memset(nor->array + start, 0xFF, length);
             }
             trace_xenium_flash_erase(start, length);
-            xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_NORMAL);
+            xenium_nor_set_state(nor, failed ? XENIUM_MEMORY_STATE_ERROR : XENIUM_MEMORY_STATE_NORMAL);
         } else if (v == 0x10 && a == XENIUM_UNLOCK1) {
             /* A chip erase skips protected sectors, as the chip does. */
             uint32_t erased = 0;
@@ -997,7 +1013,7 @@ static int xenium_post_load(void *opaque, int version_id)
                      xenium_profile_name[s->profile]);
         return -EINVAL;
     }
-    if (s->nor.state > XENIUM_MEMORY_STATE_WRITE || s->nor.cycle < 1 || s->nor.cycle > 6 || s->cpld.bank > 15 ||
+    if (s->nor.state > XENIUM_MEMORY_STATE_ERROR || s->nor.cycle < 1 || s->nor.cycle > 6 || s->cpld.bank > 15 ||
         s->cpld.window < 1 || s->cpld.window > 10 || s->cpld.prior_nibble > 15) {
         error_report("modchip-xenium: the snapshot's state is not one the device can be in");
         return -EINVAL;
