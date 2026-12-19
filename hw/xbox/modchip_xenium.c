@@ -33,6 +33,8 @@
 #include "qemu/option.h"
 #include "qemu/datadir.h"
 #include "qemu/log.h"
+#include "qemu/error-report.h"
+#include "qemu/cutils.h"
 #include "hw/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "system/system.h"
@@ -123,6 +125,37 @@ static void xenium_flash_sector(uint32_t addr, uint32_t *start, uint32_t *size)
     }
 }
 
+/* The 35 erase sectors, numbered from the bottom: 0-30 the 64 KiB ones, 31 the 32 KiB, 32-33 the 8 KiB, 34 the 16 KiB. */
+#define XENIUM_SECTORS 35
+static unsigned xenium_sector_index(uint32_t addr)
+{
+    if (addr < 0x1F0000) {
+        return addr >> 16;
+    }
+    return addr < 0x1F8000 ? 31 : addr < 0x1FA000 ? 32 : addr < 0x1FC000 ? 33 : 34;
+}
+
+/* The profiles (spec 3.2). XEMU is the device as it was before the profiles, kept as the default so OMOS's existing
+ * suites run unchanged; GENUINE_ICE and OPENXENIUM_LEGACY model the measured specimens. NONE (no modchip) is a
+ * machine without this device. */
+typedef enum {
+    XENIUM_PROFILE_XEMU,
+    XENIUM_PROFILE_GENUINE_ICE,
+    XENIUM_PROFILE_OPENXENIUM_LEGACY,
+} XeniumProfile;
+
+static const char *const xenium_profile_name[] = {
+    [XENIUM_PROFILE_XEMU] = "xemu",
+    [XENIUM_PROFILE_GENUINE_ICE] = "genuine-ice",
+    [XENIUM_PROFILE_OPENXENIUM_LEGACY] = "openxenium-legacy",
+};
+
+/* The physical sectors whose autoselect protection status was measured (spec 2.7): 0x180000-0x1FFFFF. */
+#define XENIUM_MEASURED_START 0x180000
+
+/* At most this many ranges in the cpld-write-deny property. */
+#define XENIUM_DENY_MAX 8
+
 typedef enum {
     XENIUM_MEMORY_STATE_NORMAL,
     XENIUM_MEMORY_STATE_CFI,
@@ -157,6 +190,9 @@ typedef struct XeniumNor {
     uint8_t *array;         // XENIUM_FLASH_SIZE bytes
     XeniumMemoryState state;
     uint8_t cycle;          // which bus cycle of a command sequence comes next (1-6)
+    /* Flash-internal sector protection: autoselect reports it (04h = 01) and the chip refuses program and erase in
+     * these sectors. It says nothing about the CPLD, which may drop writes on its own (XeniumState.deny). */
+    bool protect[XENIUM_SECTORS];
 } XeniumNor;
 
 typedef struct XeniumState {
@@ -174,13 +210,24 @@ typedef struct XeniumState {
     uint8_t *tsop;          // TSOP_MAX_SIZE bytes, tsop_size of them loaded
     uint32_t tsop_size;     // its size, a power of two; 0: an erased TSOP
 
+    XeniumProfile profile;
+    /* CPLD write gating, separate from the flash's protection: write cycles to these physical ranges never reach the
+     * flash (no command cycle, no program, no erase). The public OpenXenium CPLD gates nothing, so none by default. */
+    struct { uint32_t start, end; } deny[XENIUM_DENY_MAX];   // end inclusive
+    unsigned deny_count;
+    uint32_t denied_at;     // the last sector a dropped write was reported in
+
     /* properties */
+    char *profile_name;     // property "profile": xemu (default), genuine-ice, openxenium-legacy
+    char *deny_spec;        // property "cpld-write-deny": START-END[;START-END...], physical, hex; lab model, none by default
+    bool unmeasured_protect;    // property "unmeasured-protect": sectors below 0x180000, whose status was never measured,
+                                // report protected (and refuse writes) instead of the lab default, unprotected
     char *rom_file;
     bool recovery_switch;   // property "recovery": the switch is set, so every reset starts bank 10
     char *tsop_file;        // property "tsop-path": the TSOP's image (256 KiB to 1 MiB), mirrored; none: an erased TSOP
     char *save_file;        // property "save-path": the flash written here, whole, half a second after its last write (for tests)
     uint32_t fail_sector;   // property "fail-sector": a flash address whose sector will not erase (a worn sector, for tests); 0xFFFFFFFF none
-    bool genuine;           // property "genuine": a model of a genuine Xenium's lock: the flash protects 0x1C0000-0x1FFFFF
+    bool genuine;           // property "genuine" (deprecated; profile=xemu only): the flash protects all of 0x1C0000-0x1FFFFF
     uint32_t misdirect_sector;  // property "misdirect-sector": erases and programs in the sector holding this address
     uint32_t misdirect_to;      // land at the same offset from "misdirect-to" instead (tests a write that goes astray)
     uint32_t boot_bank;     // property "boot-bank": the bank at power-on instead of the bootloader's (0: the TSOP boots, for a
@@ -282,13 +329,28 @@ static const MemoryRegionOps xenium_io_ops = {
     },
 };
 
-/* The genuine model: sectors from 0x1C0000 up are protected, as the flash's sector protection would hold them. An
- * erase or program there ends at once and changes nothing; autoselect reports them protected. An approximation of the
- * real chip's lock, for tests: the real rules come from OMOS's diagnostic on a genuine Xenium. */
-#define XENIUM_GENUINE_PROTECTED_START 0x1C0000
+/* Flash-internal protection of the sector holding a physical address: an erase or program there ends at once and
+ * changes nothing; autoselect reports it protected. */
 static bool xenium_protected(XeniumState *s, uint32_t addr)
 {
-    return s->genuine && addr >= XENIUM_GENUINE_PROTECTED_START;
+    return s->nor.protect[xenium_sector_index(addr)];
+}
+
+/* How a refusal by the flash's protection is named on stdout (OMOS's genuine suite reads the legacy wording). */
+static const char *xenium_protect_reason(XeniumState *s)
+{
+    return s->genuine ? "genuine: protected" : "protected by the flash";
+}
+
+/* The CPLD's write gate: true when a write cycle to this physical address is dropped before it reaches the flash. */
+static bool xenium_cpld_denies(XeniumState *s, uint32_t addr)
+{
+    for (unsigned i = 0; i < s->deny_count; i++) {
+        if (addr >= s->deny[i].start && addr <= s->deny[i].end) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* The misdirect test property: an erase or program aimed at the sector holding misdirect_sector lands as far into the
@@ -394,6 +456,19 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
         return;     // the TSOP is write-protected here; the Xenium's flash is out of reach
     }
 
+    uint32_t target = xenium_physical(s, offset);
+    if (xenium_cpld_denies(s, target)) {
+        /* The CPLD holds /WE: the flash never sees this cycle, so its command state does not move either. */
+        uint32_t start, length;
+        xenium_flash_sector(target, &start, &length);
+        if (s->denied_at != start) {
+            printf("xenium_cpld: write to %06x dropped (cpld-write-deny)\n", target);
+            fflush(stdout);
+            s->denied_at = start;
+        }
+        return;
+    }
+
     // Reset (not while a program command waits for its data: that byte is data, whatever its value)
     if(offset == 0x00 && value == 0xF0 && size == 1 && nor->state != XENIUM_MEMORY_STATE_WRITE) {
         xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_NORMAL);
@@ -409,7 +484,7 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
             uint32_t start, length;
             xenium_flash_sector(addr, &start, &length);
             if (s->refused_at != start) {
-                printf("xenium_flash: program in sector %06x refused (genuine: protected)\n", start);
+                printf("xenium_flash: program in sector %06x refused (%s)\n", start, xenium_protect_reason(s));
                 fflush(stdout);
                 s->refused_at = start;
             }
@@ -481,7 +556,7 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
                     printf("xenium_flash: sector erase %06x failed (fail-sector)\n", start);
                     fflush(stdout);
                 } else if (xenium_protected(s, start)) {
-                    printf("xenium_flash: sector erase %06x refused (genuine: protected)\n", start);
+                    printf("xenium_flash: sector erase %06x refused (%s)\n", start, xenium_protect_reason(s));
                     fflush(stdout);
                 } else {
                     memset(nor->array + start, 0xFF, length);
@@ -491,9 +566,17 @@ static void flash_write(void *opaque, hwaddr offset, uint64_t value,
             }
             else if(offset == 0xAAAA && value == 0x10 && size == 1) {
                 /* A chip erase skips protected sectors, as the chip does. */
-                uint32_t length = s->genuine ? XENIUM_GENUINE_PROTECTED_START : XENIUM_FLASH_SIZE;
-                memset(nor->array, 0xFF, length);
-                trace_xenium_flash_chip_erase(length);
+                uint32_t erased = 0;
+                for (uint32_t a = 0; a < XENIUM_FLASH_SIZE; ) {
+                    uint32_t start, length;
+                    xenium_flash_sector(a, &start, &length);
+                    if (!xenium_protected(s, start)) {
+                        memset(nor->array + start, 0xFF, length);
+                        erased += length;
+                    }
+                    a = start + length;
+                }
+                trace_xenium_flash_chip_erase(erased);
                 xenium_nor_set_state(nor, XENIUM_MEMORY_STATE_NORMAL);
             }
             nor->cycle = 1;
@@ -523,16 +606,114 @@ static void xenium_reset(void *opaque)
     printf("%s: reset, bank %d%s\n", __func__, s->cpld.bank, s->cpld.tsop_boot ? " (TSOP boot)" : "");
 }
 
+/* cpld-write-deny: "START-END[;START-END...]", physical flash addresses in hex, END inclusive. */
+static bool xenium_parse_deny(XeniumState *s, Error **errp)
+{
+    s->deny_count = 0;
+    if (!s->deny_spec || !*s->deny_spec) {
+        return true;
+    }
+    g_auto(GStrv) ranges = g_strsplit(s->deny_spec, ";", -1);
+    for (unsigned i = 0; ranges[i]; i++) {
+        const char *p = ranges[i];
+        const char *rest;
+        uint64_t start, end;
+        if (s->deny_count == XENIUM_DENY_MAX) {
+            error_setg(errp, "modchip-xenium: cpld-write-deny takes at most %d ranges", XENIUM_DENY_MAX);
+            return false;
+        }
+        if (qemu_strtou64(p, &rest, 16, &start) || *rest != '-' ||
+            qemu_strtou64(rest + 1, &rest, 16, &end) || *rest != '\0' ||
+            start > end || end >= XENIUM_FLASH_SIZE) {
+            error_setg(errp, "modchip-xenium: cpld-write-deny range '%s' is not START-END (hex, inside 0-1FFFFF)", p);
+            return false;
+        }
+        s->deny[s->deny_count].start = start;
+        s->deny[s->deny_count].end = end;
+        s->deny_count++;
+    }
+    return true;
+}
+
+/* The profile and the protection map it sets (spec 2.7, 3.2), and the legacy properties it cannot be combined with. */
+static bool xenium_configure(XeniumState *s, Error **errp)
+{
+    bool explicit_profile = s->profile_name && *s->profile_name;
+    s->profile = XENIUM_PROFILE_XEMU;
+    if (explicit_profile) {
+        unsigned i;
+        for (i = 0; i < ARRAY_SIZE(xenium_profile_name); i++) {
+            if (!strcmp(s->profile_name, xenium_profile_name[i])) {
+                break;
+            }
+        }
+        if (i == ARRAY_SIZE(xenium_profile_name)) {
+            error_setg(errp, "modchip-xenium: unknown profile '%s' (xemu, genuine-ice, openxenium-legacy)",
+                       s->profile_name);
+            return false;
+        }
+        s->profile = i;
+    }
+
+    if (s->genuine) {
+        if (s->profile != XENIUM_PROFILE_XEMU) {
+            error_setg(errp, "modchip-xenium: genuine=on cannot be combined with profile=%s (genuine=on is the "
+                       "deprecated whole-0x1C0000-0x1FFFFF lock of profile=xemu; profile=genuine-ice has the measured "
+                       "protection map)", xenium_profile_name[s->profile]);
+            return false;
+        }
+        warn_report("modchip-xenium: genuine=on is deprecated: it protects all of 0x1C0000-0x1FFFFF, which no "
+                    "measured board does; use profile=genuine-ice for the measured map");
+    }
+
+    memset(s->nor.protect, 0, sizeof(s->nor.protect));
+    switch (s->profile) {
+    case XENIUM_PROFILE_XEMU:
+        if (s->genuine) {
+            for (uint32_t a = 0x1C0000; a < XENIUM_FLASH_SIZE; a++) {
+                s->nor.protect[xenium_sector_index(a)] = true;
+            }
+        }
+        break;
+    case XENIUM_PROFILE_GENUINE_ICE:
+        /* Measured (spec 2.7): 0x1C0000 and 0x1D0000 protected; the other measured upper sectors are not. */
+        s->nor.protect[xenium_sector_index(0x1C0000)] = true;
+        s->nor.protect[xenium_sector_index(0x1D0000)] = true;
+        break;
+    case XENIUM_PROFILE_OPENXENIUM_LEGACY:
+        /* Measured: no upper sector protected. */
+        break;
+    }
+    if (s->unmeasured_protect) {
+        for (uint32_t a = 0; a < XENIUM_MEASURED_START; a += 0x10000) {
+            s->nor.protect[xenium_sector_index(a)] = true;
+        }
+    }
+
+    if (!xenium_parse_deny(s, errp)) {
+        return false;
+    }
+    printf("modchip-xenium: profile %s%s%s%s\n", xenium_profile_name[s->profile],
+           s->genuine ? ", genuine=on (deprecated)" : "", s->unmeasured_protect ? ", unmeasured sectors protected" : "",
+           s->deny_count ? ", cpld-write-deny set" : "");
+    return true;
+}
+
 static void xenium_realize(DeviceState *dev, Error **errp)
 {
     XeniumState *s = XENIUM_DEVICE(dev);
     ISADevice *isa = ISA_DEVICE(dev);
     Error *err = NULL;
 
+    if (!xenium_configure(s, errp)) {
+        return;
+    }
+
     s->nor.array = g_malloc0(XENIUM_FLASH_SIZE);
     s->tsop = g_malloc0(TSOP_MAX_SIZE);
     s->refused_at = 0xFFFFFFFF;
     s->misdirect_told = 0xFFFFFFFF;
+    s->denied_at = 0xFFFFFFFF;
 
     //Read Xenium Flash Dump (2MB file)
     int fd = qemu_open(s->rom_file, O_RDONLY | O_BINARY, NULL);
@@ -624,6 +805,9 @@ static void xenium_realize(DeviceState *dev, Error **errp)
 }
 
 static const Property xenium_properties[] = {
+    DEFINE_PROP_STRING("profile", XeniumState, profile_name),
+    DEFINE_PROP_STRING("cpld-write-deny", XeniumState, deny_spec),
+    DEFINE_PROP_BOOL("unmeasured-protect", XeniumState, unmeasured_protect, false),
     DEFINE_PROP_STRING("rom-path", XeniumState, rom_file),
     DEFINE_PROP_BOOL("recovery", XeniumState, recovery_switch, false),
     DEFINE_PROP_STRING("tsop-path", XeniumState, tsop_file),

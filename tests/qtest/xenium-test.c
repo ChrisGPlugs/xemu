@@ -185,11 +185,243 @@ static void test_wide_reads(void)
     rig_stop(&r);
 }
 
+/* ---- Protection: flash-internal status and CPLD gating, kept apart (spec 2.7) ---- */
+
+/* The 11 measured sector starts and where to reach them: bank 1 covers 0x180000-0x1BFFFF, bank 10 0x1C0000-0x1FFFFF. */
+static const uint32_t measured_start[11] = {
+    0x180000, 0x190000, 0x1A0000, 0x1B0000, 0x1C0000, 0x1D0000, 0x1E0000, 0x1F0000, 0x1F8000, 0x1FA000, 0x1FC000,
+};
+
+static uint8_t bank_for(uint32_t p)
+{
+    return p >= 0x1C0000 ? 10 : p >= 0x180000 ? 1 : 9;
+}
+
+static void unlock(Rig *r, uint8_t cmd)
+{
+    qtest_writeb(r->qts, WINDOW + 0xAAAA, 0xAA);
+    qtest_writeb(r->qts, WINDOW + 0x5555, 0x55);
+    qtest_writeb(r->qts, WINDOW + 0xAAAA, cmd);
+}
+
+static void array_mode(Rig *r)
+{
+    qtest_writeb(r->qts, WINDOW, 0xF0);
+}
+
+/* Autoselect status of the sector at physical p, read twice (both must agree), then back to array mode. */
+static uint8_t protect_status(Rig *r, uint32_t p)
+{
+    uint8_t b = bank_for(p);
+    select_bank(r, b);
+    unlock(r, 0x90);
+    g_assert_cmphex(qtest_readb(r->qts, WINDOW + 0), ==, 0x01);
+    g_assert_cmphex(qtest_readb(r->qts, WINDOW + 2), ==, 0xC4);
+    uint32_t u = p - spec_bank[b].base;
+    uint8_t first = qtest_readb(r->qts, WINDOW + u + 4);
+    uint8_t second = qtest_readb(r->qts, WINDOW + u + 4);
+    g_assert_cmphex(first, ==, second);
+    array_mode(r);
+    return first;
+}
+
+/* Program one byte at physical p (clearing bits only); returns what the array then holds there. */
+static uint8_t program(Rig *r, uint32_t p, uint8_t val)
+{
+    uint8_t b = bank_for(p);
+    select_bank(r, b);
+    unlock(r, 0xA0);
+    qtest_writeb(r->qts, WINDOW + p - spec_bank[b].base, val);
+    array_mode(r);
+    return qtest_readb(r->qts, WINDOW + p - spec_bank[b].base);
+}
+
+typedef struct ProtectCase {
+    const char *props;
+    uint8_t want[11];
+} ProtectCase;
+
+/* Spec 2.7's table, per profile. */
+static const ProtectCase case_genuine_ice = { "profile=genuine-ice", { 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0 } };
+static const ProtectCase case_legacy = { "profile=openxenium-legacy", { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } };
+static const ProtectCase case_xemu = { NULL, { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } };
+static const ProtectCase case_xemu_genuine = { "genuine=on", { 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1 } };
+
+/* Gate 3, protection: the 11 measured statuses, each read twice, and array mode afterwards byte for byte as before. */
+static void test_protection_map(const void *data)
+{
+    const ProtectCase *c = data;
+    Rig r;
+    rig_start(&r, c->props);
+    g_autofree uint8_t *got = g_malloc(0x40000);
+    for (unsigned i = 0; i < 11; i++) {
+        uint8_t status = protect_status(&r, measured_start[i]);
+        if (status != c->want[i]) {
+            g_test_message("%s: sector 0x%06x reports %02x, the spec says %02x", c->props ? c->props : "profile=xemu",
+                           measured_start[i], status, c->want[i]);
+            g_assert_not_reached();
+        }
+    }
+    for (uint8_t b = 1; b <= 10; b += 9) {
+        select_bank(&r, b);
+        qtest_memread(r.qts, WINDOW, got, 0x40000);
+        g_assert_cmpmem(got, 0x40000, r.flash + spec_bank[b].base, 0x40000);
+    }
+    rig_stop(&r);
+}
+
+/* Status 00 is not permission, and status 01 is enforced by the flash itself. With no CPLD gate (the public CPLD
+ * has none), the unprotected settings and EEPROM sectors take a program; the protected 0x1C0000 does not. With a CPLD
+ * gate over the settings and EEPROM sectors, the status there still reads 00, but the program is dropped. */
+static void test_status_is_not_permission(void)
+{
+    static const uint32_t small[3] = { 0x1F8000, 0x1FA000, 0x1FC000 };
+    Rig r;
+
+    rig_start(&r, "profile=genuine-ice");
+    for (unsigned i = 0; i < 3; i++) {
+        g_assert_cmphex(protect_status(&r, small[i]), ==, 0x00);
+        uint8_t old = r.flash[small[i] + 0x10];
+        g_assert_cmphex(program(&r, small[i] + 0x10, old & 0x0F), ==, old & 0x0F);  /* no gate: written */
+    }
+    g_assert_cmphex(protect_status(&r, 0x1C0000), ==, 0x01);
+    uint8_t old = r.flash[0x1C0010];
+    g_assert_cmphex(program(&r, 0x1C0010, old & 0x0F), ==, old);     /* refused by the flash */
+    rig_stop(&r);
+
+    rig_start(&r, "profile=genuine-ice,cpld-write-deny=1F8000-1FFFFF");
+    for (unsigned i = 0; i < 3; i++) {
+        g_assert_cmphex(protect_status(&r, small[i]), ==, 0x00);   /* the flash still says unprotected */
+        uint8_t was = r.flash[small[i] + 0x10];
+        g_assert_cmphex(program(&r, small[i] + 0x10, was & 0x0F), ==, was);     /* but the CPLD drops the write */
+    }
+    old = r.flash[0x1E0010];
+    g_assert_cmphex(program(&r, 0x1E0010, old & 0x0F), ==, old & 0x0F);   /* outside the gate: written */
+    rig_stop(&r);
+}
+
+/* Sectors below 0x180000 were never measured: the lab default reports them unprotected; unmeasured-protect=on
+ * reports them protected and the flash then refuses writes there. Measured sectors keep their profile values. */
+static void test_unmeasured_sectors(void)
+{
+    Rig r;
+    rig_start(&r, "profile=genuine-ice");
+    g_assert_cmphex(protect_status(&r, 0x000000), ==, 0x00);
+    g_assert_cmphex(protect_status(&r, 0x170000), ==, 0x00);
+    rig_stop(&r);
+
+    rig_start(&r, "profile=genuine-ice,unmeasured-protect=on");
+    g_assert_cmphex(protect_status(&r, 0x000000), ==, 0x01);
+    g_assert_cmphex(protect_status(&r, 0x170000), ==, 0x01);
+    g_assert_cmphex(protect_status(&r, 0x180000), ==, 0x00);
+    g_assert_cmphex(protect_status(&r, 0x1C0000), ==, 0x01);
+    uint8_t old = r.flash[0x000010];
+    g_assert_cmphex(program(&r, 0x000010, old & 0x0F), ==, old);
+    rig_stop(&r);
+}
+
+/* Erase honours the flash's protection: genuine-ice refuses 0x1D0000 and erases 0x1E0000. */
+static void test_erase_protection(void)
+{
+    Rig r;
+    rig_start(&r, "profile=genuine-ice");
+    select_bank(&r, 10);
+    unlock(&r, 0x80);
+    qtest_writeb(r.qts, WINDOW + 0xAAAA, 0xAA);
+    qtest_writeb(r.qts, WINDOW + 0x5555, 0x55);
+    qtest_writeb(r.qts, WINDOW + 0x10000, 0x30);     /* 0x1D0000 */
+    g_assert_cmphex(qtest_readb(r.qts, WINDOW + 0x10000), ==, r.flash[0x1D0000]);
+    unlock(&r, 0x80);
+    qtest_writeb(r.qts, WINDOW + 0xAAAA, 0xAA);
+    qtest_writeb(r.qts, WINDOW + 0x5555, 0x55);
+    qtest_writeb(r.qts, WINDOW + 0x20000, 0x30);     /* 0x1E0000 */
+    g_autofree uint8_t *got = g_malloc(0x10000);
+    qtest_memread(r.qts, WINDOW + 0x20000, got, 0x10000);
+    for (uint32_t i = 0; i < 0x10000; i++) {
+        g_assert_cmphex(got[i], ==, 0xFF);
+    }
+    g_assert_cmphex(qtest_readb(r.qts, WINDOW + 0x30000), ==, r.flash[0x1F0000]);  /* the neighbour is untouched */
+    rig_stop(&r);
+}
+
+/* ---- Configurations the device must refuse ---- */
+
+/* Start QEMU with these device properties and expect it to fail at once, naming the problem. */
+static void expect_refused(const char *props, const char *message)
+{
+    g_autofree char *dir = g_dir_make_tmp("xenium-test-XXXXXX", NULL);
+    g_autofree char *image = g_build_filename(dir, "flash.bin", NULL);
+    g_autofree char *toml = g_build_filename(dir, "xemu.toml", NULL);
+    g_autofree char *eeprom = g_build_filename(dir, "eeprom.bin", NULL);
+    g_autofree char *zero = g_malloc0(FLASH_SIZE);
+    g_assert_true(g_file_set_contents(image, zero, FLASH_SIZE, NULL));
+    g_autofree char *settings = g_strdup_printf("[sys.files]\nbootrom_path = ''\nflashrom_path = ''\n"
+                                                "eeprom_path = '%s'\nhdd_path = ''\ndvd_path = ''\n", eeprom);
+    g_assert_true(g_file_set_contents(toml, settings, -1, NULL));
+    g_autofree char *device = g_strdup_printf("modchip-xenium,rom-path=%s,%s", image, props);
+    const char *argv[] = { qtest_qemu_binary(NULL), "-config_path", toml, "-machine", "xbox", "-display", "none",
+                           "-accel", "qtest", "-qtest", "null", "-device", device, NULL };
+    GPid pid;
+    gint err_fd;
+    g_assert_true(g_spawn_async_with_pipes(NULL, (char **)argv, NULL, G_SPAWN_DO_NOT_REAP_CHILD |
+                                           G_SPAWN_STDOUT_TO_DEV_NULL, NULL, NULL, &pid, NULL, NULL, &err_fd, NULL));
+    int status = 0;
+    pid_t done = 0;
+    for (int i = 0; i < 300 && done == 0; i++) {     /* 30 s */
+        done = waitpid(pid, &status, WNOHANG);
+        if (done == 0) {
+            g_usleep(100 * 1000);
+        }
+    }
+    if (done == 0) {
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+    }
+    GString *err = g_string_new(NULL);
+    char buf[512];
+    ssize_t n;
+    while ((n = read(err_fd, buf, sizeof(buf))) > 0) {
+        g_string_append_len(err, buf, n);
+    }
+    close(err_fd);
+    g_assert_cmpint(done, ==, pid);         /* it stopped by itself, without running the machine */
+    /* Refused: exit status 1, or a crash in xemu's existing exit race (exit() from the QEMU thread while the NV2A
+     * renderer thread is starting GL); never a clean exit 0. The message below is what proves the refusal. */
+    g_assert_true((WIFEXITED(status) && WEXITSTATUS(status) != 0) || WIFSIGNALED(status));
+    if (!strstr(err->str, message)) {
+        g_test_message("stderr: %s", err->str);
+        g_assert_not_reached();
+    }
+    g_string_free(err, true);
+    unlink(image);
+    unlink(toml);
+    unlink(eeprom);
+    rmdir(dir);
+}
+
+static void test_refused_configurations(void)
+{
+    expect_refused("genuine=on,profile=genuine-ice", "genuine=on cannot be combined with profile=genuine-ice");
+    expect_refused("genuine=on,profile=openxenium-legacy", "genuine=on cannot be combined with profile=openxenium-legacy");
+    expect_refused("profile=genuine", "unknown profile 'genuine'");
+    expect_refused("cpld-write-deny=1F8000", "cpld-write-deny range '1F8000'");
+    expect_refused("cpld-write-deny=1FFFFF-1F8000", "cpld-write-deny range");
+    expect_refused("cpld-write-deny=1F8000-200000", "cpld-write-deny range");
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/xenium/bank-map", test_bank_map);
     qtest_add_func("/xenium/shared-alias", test_shared_alias);
     qtest_add_func("/xenium/wide-reads", test_wide_reads);
+    qtest_add_data_func("/xenium/protection/genuine-ice", &case_genuine_ice, test_protection_map);
+    qtest_add_data_func("/xenium/protection/openxenium-legacy", &case_legacy, test_protection_map);
+    qtest_add_data_func("/xenium/protection/xemu", &case_xemu, test_protection_map);
+    qtest_add_data_func("/xenium/protection/xemu-genuine-deprecated", &case_xemu_genuine, test_protection_map);
+    qtest_add_func("/xenium/protection/status-is-not-permission", test_status_is_not_permission);
+    qtest_add_func("/xenium/protection/unmeasured", test_unmeasured_sectors);
+    qtest_add_func("/xenium/protection/erase", test_erase_protection);
+    qtest_add_func("/xenium/config/refused", test_refused_configurations);
     return g_test_run();
 }
