@@ -54,6 +54,7 @@ typedef struct Rig {
 } Rig;
 
 static void rig_start_full(Rig *r, const char *extra, const char *args);
+static void rig_clean(Rig *r);
 
 static void rig_start(Rig *r, const char *extra)
 {
@@ -95,6 +96,11 @@ static void rig_stop(Rig *r)
     /* xemu does not stop on SIGTERM, which is how libqtest ends QEMU: ask it to quit first. */
     qobject_unref(qtest_qmp(r->qts, "{ 'execute': 'quit' }"));
     qtest_quit(r->qts);
+    rig_clean(r);
+}
+
+static void rig_clean(Rig *r)
+{
     g_autofree char *toml = g_build_filename(r->dir, "xemu.toml", NULL);
     g_autofree char *eeprom = g_build_filename(r->dir, "eeprom.bin", NULL);
     unlink(r->image);
@@ -960,6 +966,80 @@ static void test_reset_lifecycle(void)
     rig_stop(&r);
 }
 
+/* The page at the top of the window with an MCPX boot ROM (a synthetic one): the boot ROM in its last 512 bytes, below
+ * it the flash of the bank the last reset started in. The bank a guest boots with a warm reset must bring its own bytes
+ * there, not those of the bank the machine powered on with. */
+static void check_boot_rom_page(Rig *r, uint32_t bank_base)
+{
+    uint8_t got[0x1000];
+    qtest_memread(r->qts, 0xFFFFF000ULL, got, sizeof(got));
+    g_assert_cmpmem(got, 0xE00, r->flash + bank_base + 0x3F000, 0xE00);
+    for (unsigned i = 0xE00; i < sizeof(got); i++) {
+        g_assert_cmphex(got[i], ==, 0xA5);
+    }
+}
+
+static void test_boot_rom_page(void)
+{
+    Rig r;
+    GError *err = NULL;
+    g_autofree char *dir = g_dir_make_tmp("xenium-mcpx-XXXXXX", &err);
+    g_assert_no_error(err);
+    g_autofree char *file = g_build_filename(dir, "mcpx.bin", NULL);
+    char mcpx[512];
+    memset(mcpx, 0xA5, sizeof(mcpx));
+    g_file_set_contents(file, mcpx, sizeof(mcpx), &err);
+    g_assert_no_error(err);
+    g_autofree char *args = g_strdup_printf("-machine bootrom=%s", file);
+
+    rig_start_full(&r, NULL, args);
+    check_boot_rom_page(&r, 0x180000);
+    select_bank(&r, 3);
+    warm_reset(&r);
+    check_boot_rom_page(&r, 0x000000);
+    cold_reset(&r);
+    check_boot_rom_page(&r, 0x180000);
+    rig_stop(&r);
+    unlink(file);
+    rmdir(dir);
+}
+
+/* A changed flash is written back to rom-path when xemu quits (and 2 s after the last change); with save-path it goes
+ * there, and rom-path stays as it was. */
+static void test_write_back(void)
+{
+    for (int with_save = 0; with_save <= 1; with_save++) {
+        Rig r;
+        GError *err = NULL;
+        g_autofree char *dir = g_dir_make_tmp("xenium-back-XXXXXX", &err);
+        g_assert_no_error(err);
+        g_autofree char *saved = g_build_filename(dir, "saved.bin", NULL);
+        g_autofree char *props = with_save ? g_strdup_printf("save-path=%s", saved) : NULL;
+        const uint32_t p = 0x001235;
+
+        rig_start(&r, props);
+        uint8_t val = r.flash[p] & 0x5A;
+        g_assert_cmphex(val, !=, r.flash[p]);
+        g_assert_cmphex(program(&r, p, val), ==, val);
+        qobject_unref(qtest_qmp(r.qts, "{ 'execute': 'quit' }"));
+        qtest_wait_qemu(r.qts);
+
+        g_autofree char *now = NULL;
+        gsize length = 0;
+        g_file_get_contents(r.image, &now, &length, &err);
+        g_assert_no_error(err);
+        if (!with_save) {
+            r.flash[p] = val;
+        }
+        g_assert_cmpmem(now, length, r.flash, FLASH_SIZE);
+        qtest_quit(r.qts);
+        r.qts = NULL;
+        rig_clean(&r);
+        unlink(saved);
+        rmdir(dir);
+    }
+}
+
 static void wait_migration(QTestState *qts)
 {
     for (int i = 0; i < 600; i++) {
@@ -1047,6 +1127,8 @@ int main(int argc, char **argv)
     qtest_add_data_func("/xenium/lifecycle/power-cut/erase-torn", &cut_erase_torn, test_power_cut);
     qtest_add_func("/xenium/lifecycle/snapshot", test_snapshot);
     qtest_add_func("/xenium/lifecycle/reset", test_reset_lifecycle);
+    qtest_add_func("/xenium/lifecycle/boot-rom-page", test_boot_rom_page);
+    qtest_add_func("/xenium/lifecycle/write-back", test_write_back);
     qtest_add_data_func("/xenium/autoselect/genuine-ice", "profile=genuine-ice", test_autoselect_all);
     qtest_add_data_func("/xenium/autoselect/openxenium-legacy", "profile=openxenium-legacy", test_autoselect_all);
     qtest_add_data_func("/xenium/autoselect/xemu", NULL, test_autoselect_all);
