@@ -28,7 +28,8 @@
  *
  * Properties: rom-path (the 1 MiB image), size (1048576; the 2 MiB build is not modelled yet),
  * fail-sector (an address whose sector will not erase: a worn sector, for tests), save-path (the flash
- * saved there after writes, for tests),
+ * saved there after writes, for tests), cut-after-writes / cut-tear / report-writes (a power cut at a chosen flash
+ * write cycle, lost or half applied, and the count of them, for tests: as modchip-xenium's),
  * tsop-path (the console's own flash, for a disabled chip), pad-h0 / pad-bt (true: grounded at
  * power-on), wp / tbl (false: the pin is low, writes refused).
  */
@@ -38,6 +39,7 @@
 #include "qemu/datadir.h"
 #include "hw/qdev-properties.h"
 #include "migration/vmstate.h"
+#include "system/runstate.h"
 #include "system/system.h"
 #include "hw/hw.h"
 #include "hw/loader.h"
@@ -97,6 +99,13 @@ typedef struct AladdinState {
     bool tbl;                 /* TBL# high: writes allowed in the top block */
     char *save_file;          /* the flash written here, whole, half a second after its last write (for tests) */
     QEMUTimer *save_timer;
+    uint32_t cut_after_writes; /* the power goes at this flash write cycle of the guest (from 1, commands included): that
+                               * cycle is lost, the flash is saved and the machine shuts down; 0 never */
+    bool cut_tear;            /* the cut cycle lands half done: a program's low four bits, an erase's first half */
+    bool report_writes;       /* each save-path save prints the guest's write cycles so far */
+    uint32_t write_cycles;    /* the guest's flash write cycles since xemu started */
+    bool powered_off;         /* the cut struck: nothing reaches the flash any more */
+    bool tearing;             /* the cycle being applied is the torn one */
     uint32_t fail_sector;     /* a flash address whose sector will not erase (a worn sector, for tests); 0xFFFFFFFF none */
 } AladdinState;
 
@@ -222,7 +231,7 @@ static void aladdin_erase(AladdinState *s, uint32_t address, uint32_t unit, cons
     } else if (s->fail_sector >= start && s->fail_sector - start < unit) {
         printf("aladdin_flash: %s erase %06x failed (fail-sector)\n", what, start);
     } else {
-        memset(s->flash + start, 0xFF, unit);
+        memset(s->flash + start, 0xFF, s->tearing ? unit / 2 : unit);    /* torn: the first half only */
         printf("aladdin_flash: %s erase %06x, %u bytes\n", what, start, unit);
     }
     fflush(stdout);
@@ -238,10 +247,49 @@ static void aladdin_save(void *opaque)
     if (f != NULL) {
         fclose(f);
     }
+    if (s->report_writes) {
+        printf("aladdin_flash: %u write cycles\n", s->write_cycles);
+    }
     fflush(stdout);
 }
 
+static void aladdin_write_cycle(void *opaque, hwaddr offset, uint64_t value, unsigned size);
+
+/* cut-after-writes: counts the guest's write cycles and, at the chosen one, cuts the power: that cycle lost (or, with
+ * cut-tear, half applied), the flash saved as it is, the machine shut down. Nothing after it reaches the flash. */
 static void aladdin_flash_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
+{
+    AladdinState *s = opaque;
+    if (s->powered_off) {
+        return;
+    }
+    s->write_cycles++;
+    if (s->cut_after_writes == 0 || s->write_cycles != s->cut_after_writes) {
+        aladdin_write_cycle(opaque, offset, value, size);
+        return;
+    }
+    if (s->cut_tear) {
+        s->tearing = true;
+        aladdin_write_cycle(opaque, offset, value, size);
+        s->tearing = false;
+    }
+    s->powered_off = true;
+    /* The flash comes back from a power cut reading its array: no command half entered. */
+    s->mode = FLASH_READ;
+    s->cycle = 1;
+    s->program_next = false;
+    s->erase_armed = false;
+    printf("aladdin_flash: power cut at write cycle %u (%06" HWADDR_PRIx " = %02" PRIx64 ", %s)\n", s->write_cycles, offset, value,
+           s->cut_tear ? "torn" : "lost");
+    if (s->save_timer) {
+        timer_del(s->save_timer);
+        aladdin_save(s);
+    }
+    fflush(stdout);
+    qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
+}
+
+static void aladdin_write_cycle(void *opaque, hwaddr offset, uint64_t value, unsigned size)
 {
     AladdinState *s = opaque;
     if (s->save_timer) {
@@ -257,7 +305,7 @@ static void aladdin_flash_write(void *opaque, hwaddr offset, uint64_t value, uns
     if (s->program_next) {
         s->program_next = false;
         if (aladdin_writable(s, address)) {
-            s->flash[address] &= data;      /* programming only clears bits */
+            s->flash[address] &= s->tearing ? (data | 0xF0) : data;  /* only clears bits; torn: the low four only */
         } else {
             static int refused;
             if (refused++ < 8) {
@@ -429,6 +477,9 @@ static const Property aladdin_properties[] = {
     DEFINE_PROP_BOOL("tbl", AladdinState, tbl, true),
     DEFINE_PROP_UINT32("fail-sector", AladdinState, fail_sector, 0xFFFFFFFF),
     DEFINE_PROP_STRING("save-path", AladdinState, save_file),
+    DEFINE_PROP_UINT32("cut-after-writes", AladdinState, cut_after_writes, 0),
+    DEFINE_PROP_BOOL("cut-tear", AladdinState, cut_tear, false),
+    DEFINE_PROP_BOOL("report-writes", AladdinState, report_writes, false),
 };
 
 static const VMStateDescription vmstate_aladdin = {
